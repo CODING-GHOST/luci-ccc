@@ -1,0 +1,25 @@
+name: LuCI partition manager
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          python3 -m unittest discover -s tests -v
+          node --check luci-app-partition-manager/htdocs/luci-static/resources/view/partition-manager.js
+      - name: Package ImmortalWrt 25.12.2 x86-64 APK
+        run: bash build-apk.sh output
+      - uses: actions/upload-artifact@v4
+        with:
+          name: partition-manager-x86-64
+          path: output/*.apk
+          if-no-files-found: error

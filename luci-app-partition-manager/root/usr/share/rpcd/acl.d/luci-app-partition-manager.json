@@ -1,0 +1,7 @@
+{
+  "luci-app-partition-manager": {
+    "description": "Plan and move an ext4 data partition",
+    "read": { "ubus": { "partition.manager": [ "inspect", "preview", "status" ] } },
+    "write": { "ubus": { "partition.manager": [ "start" ] } }
+  }
+}

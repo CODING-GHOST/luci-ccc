@@ -1,0 +1,17 @@
+#!/usr/bin/python3 -I
+import sys
+import json
+sys.path.insert(0,'/usr/lib/partition-manager')
+fields=dict(efi=32,root=32,gap=32,size=32)
+if sys.argv[1:]==['list']:
+    print(json.dumps(dict(inspect={},status={},preview=fields,
+                          start=dict(fields,token='',confirm=False,password=''))))
+elif len(sys.argv)==3 and sys.argv[1]=='call':
+    try:
+        from manager import handle
+        result=handle(sys.argv[2],json.load(sys.stdin))
+    except ValueError as e:
+        result={'error':str(e)}
+    except Exception as e:
+        result={'error':'运行环境或设备异常 '+type(e).__name__}
+    print(json.dumps(result))

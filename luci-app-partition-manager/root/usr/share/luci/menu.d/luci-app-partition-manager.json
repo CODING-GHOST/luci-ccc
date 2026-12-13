@@ -1,0 +1,8 @@
+{
+  "admin/system/partition-manager": {
+    "title": "分区管理",
+    "order": 82,
+    "action": { "type": "view", "path": "partition-manager" },
+    "depends": { "acl": [ "luci-app-partition-manager" ] }
+  }
+}
