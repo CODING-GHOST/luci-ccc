@@ -1,0 +1,7 @@
+{
+  "luci-app-strongswan-manager": {
+    "description": "View strongSwan sessions and manage local VPN accounts",
+    "read": { "ubus": { "strongswan.manager": [ "status" ] } },
+    "write": { "ubus": { "strongswan.manager": [ "account" ] } }
+  }
+}

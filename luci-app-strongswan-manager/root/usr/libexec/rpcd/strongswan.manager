@@ -1,0 +1,194 @@
+#!/usr/bin/python3 -I
+"""LuCI rpcd backend for native strongSwan starter/stroke installations."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+SECRETS = Path('/etc/ipsec.secrets')
+LOCK = '/var/lock/strongswan-manager.lock'
+METHODS = {'status': {}, 'account': dict(action='', name='', kind='', password='', revision='')}
+NAME = r'[a-zA-Z0-9_][a-zA-Z0-9_.@-]{0,63}'
+ACCOUNT = re.compile(r'(' + NAME + r')[ \t]*:[ \t]*(XAUTH|EAP)[ \t]+"[^"\\\r\n]+"([ \t]*(?:#.*)?)', re.I | re.ASCII)
+
+
+class Error(Exception):
+    pass
+
+
+def command(*args):
+    try:
+        result = subprocess.run(args, capture_output=True, timeout=3, stdin=subprocess.DEVNULL,
+                                env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'})
+        if result.returncode == 0:
+            return result.stdout.decode('utf-8', 'replace')
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def sessions(output):
+    summary = re.search(r'Security Associations \((\d+) up, (\d+) connecting\)', output)
+    if not summary:
+        return {'online': False, 'sessions': []}
+    rows = []
+    row = None
+    for line in output[summary.end():].splitlines():
+        ike = re.match(r'\s*(.+?)\[(\d+)\]: (.*)', line)
+        if ike:
+            name, number, detail = ike.groups()
+            match = re.match(r'ESTABLISHED (.+?) ago, .*?\.\.\.([^\s\[]+)', detail)
+            if match:
+                row = dict(name=name, id=number, age=match[1], peer=match[2], user='',
+                           rx=0, tx=0, counters=False, children=0, addresses=[])
+                rows.append(row)
+            elif detail.startswith(('CONNECTING', 'REKEYING', 'DELETING')):
+                row = None
+            elif row and row['id'] == number:
+                user = re.search(r"Remote (?:XAuth|EAP) identity:\s*['\"]?([^'\"]+)", detail, re.I)
+                if user:
+                    row['user'] = user[1]
+            continue
+        if not row or not re.match(r'\s*.+\{\d+\}:', line):
+            continue
+        if 'INSTALLED,' in line:
+            row['children'] += 1
+        if ' === ' in line:
+            row['addresses'].append(line.split(' === ', 1)[1].strip())
+        for count, direction in re.findall(r'(\d+) bytes_([io])\b', line):
+            row['counters'] = True
+            row['rx' if direction == 'i' else 'tx'] += int(count)
+    return dict(online=True, up=int(summary[1]), connecting=int(summary[2]), sessions=rows)
+
+
+def accounts(data):
+    entries = {}
+    warning = ''
+    for index, raw in enumerate(data.decode('utf-8', 'surrogateescape').split('\n')):
+        line = raw.rstrip('\r')
+        if line.lstrip().startswith('#'):
+            continue
+        match = ACCOUNT.fullmatch(line)
+        if match:
+            name, kind, comment = match.groups()
+            if name.lower() in entries:
+                warning = '检测到重复账号，请先在服务器核对。'
+            entries[name.lower()] = (index, name, kind.upper(), comment)
+        elif re.search(r':\s*(?:XAUTH|EAP)\b', line, re.I):
+            warning = '存在复杂的 XAuth/EAP 记录，已切换为只读。'
+        elif re.match(r'^\s*include\s+', line, re.I):
+            path = line.split(None, 1)[1].strip()
+            if path != '/var/ipsec/ipsec.secrets' or Path(path).exists():
+                warning = '存在额外的认证文件，请通过原配置管理账号。'
+    return entries, warning
+
+
+def revision(info):
+    return f'{info.st_ino}:{info.st_mtime_ns}:{info.st_size}'
+
+
+def state():
+    result = sessions(command('/usr/sbin/ipsec', 'statusall') or '')
+    result.update(accounts=[], warning='', revision='')
+    if not SECRETS.is_file() or SECRETS.is_symlink():
+        result['warning'] = '未找到常规 ipsec.secrets 文件。'
+        return result
+    info = SECRETS.stat()
+    entries, warning = accounts(SECRETS.read_bytes())
+    result['accounts'] = [dict(name=name, kind=kind) for _, name, kind, _ in entries.values()]
+    result['revision'] = revision(info)
+    def running(service):
+        query = json.dumps({'name': service})
+        services = json.loads(command('/bin/ubus', 'call', 'service', 'list', query) or '{}')
+        return any(i.get('running') for i in services.get(service, {}).get('instances', {}).values())
+    if not result['online'] or not running('ipsec'):
+        warning = '未检测到运行中的原生 ipsec 服务或 stroke 接口。'
+    elif running('ipsec-vpnd'):
+        warning = 'ipsec-vpnd 正在管理配置，请勿同时编辑。'
+    elif info.st_nlink != 1 or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o600:
+        warning = '仅允许编辑 root 所有、权限 0600 的独立认证文件。'
+    result['warning'] = warning
+    return result
+
+
+def edit(data, action, name, kind, password):
+    if name.lower() == 'include' or not re.fullmatch(NAME, name) or kind not in ('XAUTH', 'EAP') or action not in ('add', 'reset', 'delete'):
+        raise Error('账号、认证类型或操作无效。')
+    if action != 'delete' and not re.fullmatch(r'[A-Za-z0-9!@$%&*+.,_=?~-]{12,128}', password):
+        raise Error('密码需 12–128 位，仅限英文字母、数字及 !@$%&*+.,_=?~-')
+    entries, warning = accounts(data)
+    if warning:
+        raise Error(warning)
+    record = entries.get(name.lower())
+    new = f'{name} : {kind} "{password}"'.encode()
+    if action == 'add':
+        if record:
+            raise Error('账号已存在。')
+        return data + (b'\n' if data and not data.endswith(b'\n') else b'') + new + b'\n'
+    if not record or record[1:3] != (name, kind):
+        raise Error('账号已变化，请刷新。')
+    lines = data.split(b'\n')
+    index = record[0]
+    if action == 'delete':
+        del lines[index]
+    else:
+        lines[index] = new + record[3].encode('utf-8', 'surrogateescape') + (b'\r' if lines[index].endswith(b'\r') else b'')
+    return b'\n'.join(lines)
+
+
+def replace(data, expected):
+    with tempfile.NamedTemporaryFile(dir=SECRETS.parent, delete=False) as f:
+        temp = Path(f.name)
+        try:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+            if SECRETS.is_symlink() or SECRETS.read_bytes() != expected:
+                raise Error('认证文件已被其他程序修改，请刷新后核对。')
+            os.replace(temp, SECRETS)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def update(params):
+    with open(LOCK, 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        status = state()
+        if status['warning']:
+            raise Error(status['warning'])
+        if params.get('revision') != status['revision']:
+            raise Error('账号列表已变化，请刷新后重试。')
+        old = SECRETS.read_bytes()
+        if revision(SECRETS.lstat()) != status['revision']:
+            raise Error('认证文件已变化，请刷新后重试。')
+        new = edit(old, **{key: params.get(key, '') for key in ('action', 'name', 'kind', 'password')})
+        replace(new, old)
+        if command('/usr/sbin/ipsec', 'rereadsecrets') is None:
+            replace(old, new)
+            if command('/usr/sbin/ipsec', 'rereadsecrets') is None:
+                raise Error('已恢复原文件，重载仍失败，请核对服务。')
+            raise Error('重载失败，已恢复原文件。')
+        return {'ok': True}
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['list']:
+        print(json.dumps(METHODS))
+    elif len(sys.argv) == 3 and sys.argv[1] == 'call':
+        try:
+            data = json.loads(sys.stdin.readline())
+            if sys.argv[2] == 'status':
+                print(json.dumps(state()))
+            elif sys.argv[2] == 'account':
+                print(json.dumps(update(data)))
+            else:
+                raise Error('未知操作。')
+        except Error as exc:
+            print(json.dumps({'error': str(exc)}))
+        except Exception:
+            print(json.dumps({'error': '操作失败，请核对服务、文件权限及磁盘空间。'}))
