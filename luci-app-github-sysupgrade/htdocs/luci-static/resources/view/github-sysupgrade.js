@@ -68,6 +68,13 @@ return view.extend({
         if (cfg.error || !cfg.job) return E('p', {}, [text(cfg.error || '无法读取更新服务，请检查 rpcd。')]);
         const repo = cfg.repository, asset = cfg.asset, installed = cfg.installed || {};
         const current = installed.tag && installed.repository;
+        let resume;
+        try {
+            const saved = JSON.parse(sessionStorage.getItem('router.upgrade.plan'));
+            if (window.location.hash === '#resume-upgrade' && saved?.token && Date.now()-saved.created < 86400000 &&
+                saved.github?.repository === repo && saved.github.asset === asset && /^[a-f0-9]{64}$/.test(saved.github.digest))
+                resume = saved.github;
+        } catch {}
         const writable = L.hasViewPermission();
         const source = E('input', { type: 'text', class: 'cbi-input-text', placeholder: 'owner/repo', value: repo });
         const filename = E('input', { type: 'text', class: 'cbi-input-text', placeholder: 'firmware.img.gz', value: asset });
@@ -134,8 +141,9 @@ return view.extend({
             if (file) actions.push(link(base + asset, '下载镜像'), '　');
             if (sum) actions.push(link(base + asset + '.sha256', '校验文件'));
             if (file && sum && cfg.protected && writable) {
-                downloadButton = button('下载到路由器并校验', async () => {
-                    const r = await download(repo, asset, v.tag_name, file.size, file.digest || '');
+                const original = resume?.tag === v.tag_name;
+                downloadButton = button(original ? '重新下载原版本并校验' : '下载到路由器并校验', async () => {
+                    const r = await download(repo, asset, v.tag_name, file.size, original ? 'sha256:' + resume.digest : file.digest || '');
                     if (!r.ok) notify(r.error);
                     await refresh();
                 }, 'cbi-button-action');
@@ -164,19 +172,26 @@ return view.extend({
                     const history = await query(repo, '?per_page=30');
                     versions.push(...history.filter(v => !v.draft && !v.prerelease && v.tag_name !== latest.tag_name));
                 } catch { warning = '　历史版本暂不可用。'; }
+                if (resume && !versions.some(v => v.tag_name === resume.tag)) {
+                    const prior = await query(repo, '/tags/' + encodeURIComponent(resume.tag));
+                    if (prior.tag_name !== resume.tag || prior.draft || prior.prerelease)
+                        throw new Error('原版本不再是正式发行版。');
+                    versions.push(prior);
+                }
                 versions.forEach((v, i) => selector.appendChild(E('option', { value: String(i) },
                     [text(v.tag_name + (i === 0 ? '（最新）' : '') + (current === repo && installed.tag === v.tag_name ? '（当前）' : ''))])));
                 message.textContent = (!current ? '当前固件未记录发布标签，无法自动比较。' :
                     current !== repo ? '当前固件与更新源来自不同仓库。' :
                     installed.tag === latest.tag_name ? '当前固件已是最新正式版。' :
                     '最新正式版与当前版本不同，请核对发布日期和分区布局。') + warning;
-                selector.value = '0';
+                selector.value = resume ? String(versions.findIndex(v => v.tag_name === resume.tag)) : '0';
+                if (resume) message.textContent = '已选中调整前的版本 ' + resume.tag + '。请重新下载并校验，之后仍需确认刷写。';
                 showVersion();
             } catch (e) { message.textContent = '查询失败，请检查浏览器网络或直接打开发布页。' + e.message; }
         }, 'cbi-button-action');
         check.disabled = !repo || !asset;
         showTask();
-        if (cfg.automatic && repo && asset) setTimeout(() => check.click(), 0);
+        if ((resume || cfg.automatic) && repo && asset) setTimeout(() => check.click(), 0);
         const docs = 'https://github.com/CODING-GHOST/luci-ccc';
         return E('div', { class: 'cbi-map' }, [
             E('h2', {}, 'GitHub 固件更新'),

@@ -146,7 +146,7 @@ def process(method, data, lock):
         os.link(path, TARGET)
         path.unlink()
         save({'phase': 'idle'})
-        return {'size': job['size'], 'sha256sum': job['sha256']}
+        return {k: job[k] for k in ('tag', 'repository', 'asset', 'size')} | {'sha256sum': job['sha256']}
     else:
         raise ValueError('无效操作')
     return {'ok': True}

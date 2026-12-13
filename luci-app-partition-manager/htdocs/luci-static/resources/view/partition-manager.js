@@ -21,6 +21,17 @@ const button = (caption, fn, style) => E('button', {
     type: 'button', class: 'btn cbi-button ' + (style || ''), click: fn
 }, caption);
 
+function upgradePlan() {
+    const match = window.location.hash.match(/^#upgrade=(\d{1,4}),(\d{1,5})$/);
+    let saved;
+    try { saved = JSON.parse(sessionStorage.getItem('router.upgrade.plan')); } catch {}
+    if (saved && Date.now() - saved.created > 86400000) saved = null;
+    if (!match) return saved?.token ? saved : null;
+    const efi = Number(match[1]), root = Number(match[2]);
+    if (efi < 32 || efi > 1024 || root < 512 || root > 32768) return null;
+    return saved?.efi === efi && saved.root === root ? saved : {efi, root, created:Date.now()};
+}
+
 function mapDisk(i, p) {
     const lengths = [i.rootStart-i.efiStart, i.systemEnd-i.rootStart,
         p.start-i.systemEnd, p.end-p.start, i.last-p.end];
@@ -41,6 +52,7 @@ function mapDisk(i, p) {
 return view.extend({
     load: function() { return Promise.all([inspect(),statusCall()]); },
     render: function(data) {
+        const upgrade=upgradePlan();
         const i=data[0], details=E('div'), report=E('div'), controls=[];
         const box=E('div', {class:'cbi-map'}, [
             E('h2',{},'分区管理'),
@@ -64,6 +76,14 @@ return view.extend({
             const active=!['idle','done','failed'].includes(s.phase);
             controls.forEach(el => el.disabled = active);
             const lines=[E('strong',{},s.message || s.error || '尚未执行任务')];
+            if (s.phase==='done' && upgrade?.token && s.job?.spec?.token === upgrade.token) {
+                const github = upgrade.github;
+                lines.push(E('p',{}, github ? '请核对数据和挂载结果，再重新下载原版本并校验。' :
+                    '请核对数据和挂载结果，再重新上传原固件。升级前将再次检查分区。'));
+                lines.push(E('a',{class:'btn cbi-button cbi-button-action',
+                    href:github ? L.url('admin/system/ota')+'#resume-upgrade' : L.url('admin/system/flash')},
+                    github ? '继续 GitHub 固件升级' : '继续手动上传升级'));
+            }
             if (s.phase==='move' && s.total)
                 lines.push(E('p',{},'已搬移 '+mib(s.done)+' / '+mib(s.total)+' · '+Math.floor(100*s.done/s.total)+'%'));
             if (s.phase==='blocked') lines.push(E('p',{},'请停止写入并通过 SSH 检查任务记录。禁止直接恢复旧 GPT。'));
@@ -77,9 +97,11 @@ return view.extend({
             box.appendChild(E('h3',{},'/dev/'+i.disk+' · /dev/'+i.part+' · '+(i.mount || '未挂载')));
             box.appendChild(mapDisk(i,i));
             box.appendChild(E('p',{},'ext4 已使用约 '+mib(i.used)+'，分区起始扇区 '+i.start+'。'));
+            if (upgrade) box.appendChild(E('p',{class:'alert-message notice'},
+                '已按待升级镜像预填 EFI 和根分区大小，另预留 4096 MiB，可修改。请先预览并确认，重启后在本标签页查看结果。'));
             const inputs=[
-                ['计划 EFI 大小',32,1024,128,'填写下一版固件的 EFI 分区大小。'],
-                ['计划根分区大小',512,32768,4096,'对应固件构建时的 ROOTFS 大小，1 GiB = 1024 MiB。'],
+                ['计划 EFI 大小',32,1024,upgrade?.efi ?? 128,'填写下一版固件的 EFI 分区大小。'],
+                ['计划根分区大小',512,32768,upgrade?.root ?? 4096,'对应固件构建时的 ROOTFS 大小，1 GiB = 1024 MiB。'],
                 ['升级后额外预留空间',0,1048576,4096,'在系统与数据分区之间保留的空闲空间。填 0 表示不额外预留。'],
                 ['数据分区容量',0,2147483647,0,'填 0 使用全部剩余空间。指定容量时，未用空间将留在磁盘末尾。']
             ].map(([title,min,max,value,hint]) => {
@@ -111,6 +133,10 @@ return view.extend({
                                 pass.value='';
                                 const res=await req;
                                 if (!res.ok) throw new Error(res.error || '请求被拒绝');
+                                if (upgrade) {
+                                    upgrade.token = p.token;
+                                    try { sessionStorage.setItem('router.upgrade.plan', JSON.stringify(upgrade)); } catch {}
+                                }
                                 ui.hideModal();
                                 details.replaceChildren();
                                 update({phase:'queued',message:'任务已提交，请勿断电或升级固件。'});
