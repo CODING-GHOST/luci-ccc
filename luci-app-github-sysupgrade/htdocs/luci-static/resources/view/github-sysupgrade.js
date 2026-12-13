@@ -1,0 +1,200 @@
+'use strict';
+'require view';
+'require rpc';
+'require ui';
+'require dom';
+
+const board = rpc.declare({ object: 'system', method: 'board' });
+const method = (method, params) => rpc.declare({ object: 'github.sysupgrade', method, params: params || [] });
+const status = method('status');
+const configure = method('configure', ['repository', 'asset', 'automatic']);
+const download = method('download', ['repository', 'asset', 'tag', 'size', 'digest']);
+const discard = method('discard');
+const text = value => document.createTextNode(String(value));
+const link = (url, label) => E('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, [text(label + ' ↗')]);
+const button = (label, fn, style) => E('button', {
+    type: 'button', class: 'btn cbi-button ' + (style || ''), click: ui.createHandlerFn(null, fn)
+}, label);
+const mib = n => (n / 1048576).toFixed(1) + ' MiB';
+const releases = repo => 'https://github.com/' + repo + '/releases';
+const page = (repo, tag) => releases(repo) + '/tag/' + encodeURIComponent(tag);
+const row = (label, value) => E('div', { class: 'cbi-value' }, [
+    E('label', { class: 'cbi-value-title' }, label), E('div', { class: 'cbi-value-field' }, value)
+]);
+const notify = message => ui.addNotification(null, E('p', {}, [text(message)]), 'error');
+
+// Render the common Release Markdown subset without inserting remote HTML.
+function notes(body) {
+    const lines = (body || '本次发布未填写发行说明。').replace(/\r/g, '').split('\n');
+    const nodes = [];
+    let table, code;
+    const inline = s => s.replace(/<\/?code>|\*\*|`/g, '').replace(/\[([^\]]+)\]\(https?:\/\/[^)]+\)/g, '$1');
+    for (const line of lines) {
+        if (line.startsWith('```')) {
+            if (code) code = null;
+            else nodes.push(code = E('pre'));
+            table = null;
+        } else if (code) code.appendChild(text(line + '\n'));
+        else if (line.trim().startsWith('|')) {
+            if (/^[| :\t-]+$/.test(line)) continue;
+            if (!table) nodes.push(table = E('table', { class: 'table' }));
+            table.appendChild(E('tr', { class: 'tr' }, line.trim().replace(/^\||\|$/g, '').split('|')
+                .map(s => E('td', { class: 'td' }, [text(inline(s.trim()))]))));
+        } else {
+            table = null;
+            if (line.trim()) nodes.push(E(/^#+ /.test(line) ? 'h4' : 'p', {}, [text(inline(line.replace(/^#+ /, '')))]));
+        }
+    }
+    return E('div', { style: 'max-height:26em;overflow:auto;overflow-wrap:anywhere;line-height:1.65' }, nodes);
+}
+
+async function query(repo, path) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+        const r = await fetch('https://api.github.com/repos/' + repo + '/releases' + path, {
+            cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', signal: controller.signal
+        });
+        if (!r.ok) throw new Error(r.status === 403 || r.status === 429 ? 'GitHub API 访问受限，请稍后重试。' :
+            r.status === 404 ? '未找到公开仓库或正式发行版。' : 'GitHub HTTP ' + r.status);
+        return await r.json();
+    } finally { clearTimeout(timer); }
+}
+
+return view.extend({
+    handleSave: null, handleSaveApply: null, handleReset: null,
+    load() { return Promise.all([board(), status()]); },
+    render([info, cfg]) {
+        if (cfg.error || !cfg.job) return E('p', {}, [text(cfg.error || '无法读取更新服务，请检查 rpcd。')]);
+        const repo = cfg.repository, asset = cfg.asset, installed = cfg.installed || {};
+        const current = installed.tag && installed.repository;
+        const writable = L.hasViewPermission();
+        const source = E('input', { type: 'text', class: 'cbi-input-text', placeholder: 'owner/repo', value: repo });
+        const filename = E('input', { type: 'text', class: 'cbi-input-text', placeholder: 'firmware.img.gz', value: asset });
+        const auto = E('input', { type: 'checkbox' });
+        auto.checked = cfg.automatic;
+        const save = button('保存设置', async () => {
+            const r = await configure(source.value.trim().replace(/^https:\/\/github\.com\//i, '').replace(/\/$/, ''),
+                filename.value.trim(), auto.checked);
+            if (r.ok) window.location.reload();
+            else notify(r.error || '保存失败');
+        }, 'cbi-button-apply');
+        const settings = E('details', { class: 'cbi-section', style: 'padding:1em' }, [
+            E('summary', { style: 'cursor:pointer;font-weight:600' }, '更新设置'),
+            row('GitHub 公开仓库', [source]), row('镜像文件名', [filename]),
+            row('自动检查', [E('label', {}, [auto, ' 打开本页时查询最新正式版'])]),
+            E('p', {}, '仅使用信任的仓库。镜像需配套同名 .sha256 文件。保存设置不会刷写固件。'), save
+        ]);
+        settings.open = !repo || !asset;
+        save.disabled = !writable;
+        const panel = E('div', { 'aria-live': 'polite' });
+        const task = E('div');
+        const selector = E('select', { class: 'cbi-input-select', 'aria-label': '选择发行版本' });
+        let versions = [], job = cfg.job, downloadButton;
+        async function refresh() {
+            try {
+                const next = await status();
+                if (!next.job) throw new Error(next.error);
+                job = next.job;
+                showTask();
+            } catch { notify('获取下载状态失败，请刷新页面。'); }
+        }
+        function showTask() {
+            const busy = job.phase === 'downloading';
+            if (downloadButton) downloadButton.disabled = !writable || busy || job.phase === 'ready';
+            const children = [];
+            if (busy) {
+                children.push(E('p', { class: 'spinning' }, [text('下载并校验 ' + job.tag + '　' +
+                    mib(job.received || 0) + ' / ' + mib(job.size))]));
+                setTimeout(refresh, 2000);
+            }
+            if (job.phase === 'failed') children.push(E('p', { class: 'alert-message danger' }, [text(job.error)]));
+            if (job.phase === 'ready') {
+                children.push(E('p', {}, [text(job.tag + '　' + job.asset + '　SHA-256 校验通过')]),
+                    E('code', { style: 'overflow-wrap:anywhere' }, [text(job.sha256)]));
+                if (cfg.protected && writable) children.push(E('p', {}, [
+                    E('a', { class: 'btn cbi-button cbi-button-action',
+                        href: L.url('admin/system/flash') + '#github-' + job.sha256 }, '进入分区检查与升级确认')
+                ]));
+            }
+            if (writable && !busy && job.phase !== 'idle') children.push(button('清理临时文件', async () => {
+                const r = await discard();
+                if (!r.ok) notify(r.error);
+                await refresh();
+            }));
+            dom.content(task, children);
+        }
+        function showVersion() {
+            const v = versions[+selector.value];
+            if (!v) return;
+            const file = v.assets.find(a => a.name === asset);
+            const sum = v.assets.find(a => a.name === asset + '.sha256');
+            const base = releases(repo) + '/download/' + encodeURIComponent(v.tag_name) + '/';
+            const actions = [];
+            if (file) actions.push(link(base + asset, '下载镜像'), '　');
+            if (sum) actions.push(link(base + asset + '.sha256', '校验文件'));
+            if (file && sum && cfg.protected && writable) {
+                downloadButton = button('下载到路由器并校验', async () => {
+                    const r = await download(repo, asset, v.tag_name, file.size, file.digest || '');
+                    if (!r.ok) notify(r.error);
+                    await refresh();
+                }, 'cbi-button-action');
+                downloadButton.disabled = ['ready','downloading'].includes(job.phase);
+                actions.unshift(downloadButton, '　');
+            }
+            dom.content(panel, [
+                E('h3', {}, [text(v.name || v.tag_name), '　', link(page(repo, v.tag_name), '查看 Release')]),
+                E('p', {}, [text(new Date(v.published_at).toLocaleString() + '　' + asset + (file ? '　' + mib(file.size) : ''))]),
+                E('p', {}, actions),
+                file && sum ? null : E('p', { class: 'alert-message warning' }, '此版本缺少指定镜像或同名 .sha256 文件。'),
+                E('h4', {}, '发行说明'), notes(v.body)
+            ].filter(Boolean));
+        }
+        selector.addEventListener('change', showVersion);
+        const message = E('p', { 'aria-live': 'polite' });
+        const check = button('检查更新', async () => {
+            message.textContent = '正在查询 GitHub…';
+            dom.content(panel, []);
+            dom.content(selector, []);
+            try {
+                const latest = await query(repo, '/latest');
+                versions = [latest];
+                let warning = '';
+                try {
+                    const history = await query(repo, '?per_page=30');
+                    versions.push(...history.filter(v => !v.draft && !v.prerelease && v.tag_name !== latest.tag_name));
+                } catch { warning = '　历史版本暂不可用。'; }
+                versions.forEach((v, i) => selector.appendChild(E('option', { value: String(i) },
+                    [text(v.tag_name + (i === 0 ? '（最新）' : '') + (current === repo && installed.tag === v.tag_name ? '（当前）' : ''))])));
+                message.textContent = (!current ? '当前固件未记录发布标签，无法自动比较。' :
+                    current !== repo ? '当前固件与更新源来自不同仓库。' :
+                    installed.tag === latest.tag_name ? '当前固件已是最新正式版。' :
+                    '最新正式版与当前版本不同，请核对发布日期和分区布局。') + warning;
+                selector.value = '0';
+                showVersion();
+            } catch (e) { message.textContent = '查询失败，请检查浏览器网络或直接打开发布页。' + e.message; }
+        }, 'cbi-button-action');
+        check.disabled = !repo || !asset;
+        showTask();
+        if (cfg.automatic && repo && asset) setTimeout(() => check.click(), 0);
+        const docs = 'https://github.com/CODING-GHOST/luci-ccc';
+        return E('div', { class: 'cbi-map' }, [
+            E('h2', {}, 'GitHub 固件更新'),
+            E('p', { class: 'cbi-map-descr' }, ['查询正式发行版，核对镜像后由你确认升级。升级前请备份配置和数据。 ',
+                link(docs + '/tree/main/luci-app-github-sysupgrade#readme', '使用说明'), ' · ', link(docs, 'GitHub 仓库')]),
+            E('div', { class: 'cbi-section' }, [
+                E('h3', {}, '当前固件'),
+                row('系统版本', [text([info.release.distribution, info.release.version, info.release.revision, info.release.target].join(' '))]),
+                row('当前 Release', current ? [link(page(current, installed.tag), installed.tag)] : '未记录发布标签'),
+                row('更新来源', repo ? [link(releases(repo), repo), '　', link(releases(repo) + '/latest', '最新发布页')] : '请先配置更新源')
+            ]),
+            settings,
+            E('div', { class: 'cbi-section' }, [
+                E('h3', {}, '可用版本'), E('p', {}, [check, '　', selector]), message,
+                cfg.protected ? E('p', {}, '下载完成后仍需进入系统升级页，检查分区并确认刷写。') :
+                    E('p', { class: 'alert-message warning' }, '当前固件未接入分区保护，仅提供浏览器下载。请勿在未核对分区布局时刷写。'),
+                task, panel
+            ])
+        ]);
+    }
+});

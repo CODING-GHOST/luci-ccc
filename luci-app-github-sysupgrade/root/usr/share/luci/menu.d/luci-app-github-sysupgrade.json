@@ -1,0 +1,8 @@
+{
+  "admin/system/ota": {
+    "title": "检查更新",
+    "order": 69,
+    "action": { "type": "view", "path": "github-sysupgrade" },
+    "depends": { "acl": [ "luci-app-github-sysupgrade", "luci-mod-system-flash" ] }
+  }
+}

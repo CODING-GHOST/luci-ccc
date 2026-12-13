@@ -1,4 +1,4 @@
-name: LuCI partition manager
+name: LuCI plugins
 on:
   push:
     branches: [main]
@@ -16,10 +16,11 @@ jobs:
       - run: |
           python3 -m unittest discover -s tests -v
           node --check luci-app-partition-manager/htdocs/luci-static/resources/view/partition-manager.js
+          node tests/github-sysupgrade.cjs
       - name: Package ImmortalWrt 25.12.2 x86-64 APK
         run: bash build-apk.sh output
       - uses: actions/upload-artifact@v4
         with:
-          name: partition-manager-x86-64
+          name: luci-ccc-x86-64
           path: output/*.apk
           if-no-files-found: error

@@ -1,0 +1,165 @@
+#!/usr/bin/python3 -I
+"""Stage public GitHub artifacts. This service never invokes sysupgrade."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+BASE = Path('/tmp/github-sysupgrade')
+META = Path('/www/router-release.json')
+TARGET = Path('/tmp/firmware.bin')
+CONFIG = 'github_sysupgrade.main.'
+METHODS = {'status': {}, 'configure': {'repository': 'str', 'asset': 'str', 'automatic': False},
+           'download': {'repository': 'str', 'asset': 'str', 'tag': 'str', 'size': 0, 'digest': 'str'},
+           'discard': {}, 'prepare': {'sha256': 'str'}}
+REPO = r'[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}'
+NAME = r'[a-zA-Z0-9][a-zA-Z0-9._+-]{0,199}'
+IMAGE = NAME + r'\.(?:img(?:\.gz)?|bin|itb)'
+LIMIT = 1024 ** 3
+
+
+def require(value, message):
+    if not value:
+        raise ValueError(message)
+
+
+def config():
+    meta = json.loads(META.read_text()) if META.exists() else {}
+    def option(name):
+        result = subprocess.run(['uci', '-q', 'get', CONFIG + name], capture_output=True, text=True)
+        return result.stdout.strip() or meta.get(name, '')
+    return dict(repository=option('repository'), asset=option('asset'),
+                automatic=option('automatic') == '1', installed=meta,
+                protected=bool(meta.get('guard') == 1 and Path('/usr/sbin/router-gpt').is_file()
+                               and Path('/usr/libexec/rpcd/router.upgrade').is_file()))
+
+
+def validate(repository, asset):
+    require(re.fullmatch(REPO, repository), '仓库格式应为 owner/repo')
+    require(re.fullmatch(IMAGE, asset), '请输入确切的 .img.gz、.img、.bin 或 .itb 文件名')
+
+
+def save(job):
+    tmp = BASE/'next'
+    tmp.write_text(json.dumps(job))
+    tmp.replace(BASE/'state')
+
+
+def read():
+    job = json.loads((BASE/'state').read_text()) if (BASE/'state').exists() else {'phase': 'idle'}
+    job.pop('ubus_rpc_session', None)
+    return job
+
+
+def checksum(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def fetch(url, dest, size):
+    subprocess.run(['curl', '-q', '-fsSL', '--proto', '=https', '--proto-redir', '=https',
+                    '--max-redirs', '5', '--connect-timeout', '12', '--max-time', '900',
+                    '--max-filesize', str(size), '-o', str(dest), url], check=True)
+
+
+def worker(job):
+    path = BASE/'image'
+    manifest = BASE/'manifest'
+    try:
+        url = 'https://github.com/{repository}/releases/download/{tag}/{asset}'.format(**job)
+        fetch(url + '.sha256', manifest, 4096)
+        match = re.fullmatch(r'([a-fA-F0-9]{64})[ \t]+\*?' + re.escape(job['asset']), manifest.read_text().strip())
+        require(match, 'SHA-256 文件格式或镜像文件名不匹配')
+        expected = match[1].lower()
+        require(not job['digest'] or job['digest'] == 'sha256:' + expected, 'GitHub 摘要与校验文件不一致')
+        fetch(url, path, job['size'])
+        require(path.stat().st_size == job['size'] and checksum(path) == expected, '镜像长度或 SHA-256 校验失败')
+        save(dict(job, phase='ready', sha256=expected))
+    except Exception as exc:
+        path.unlink(missing_ok=True)
+        save({'phase': 'failed', 'error': str(exc) if isinstance(exc, ValueError) else '下载失败，请检查网络、空间和同名 .sha256 文件'})
+    finally:
+        manifest.unlink(missing_ok=True)
+
+
+def handle(method, data):
+    data = {k: data[k] for k in METHODS[method]}
+    os.umask(0o077)
+    BASE.mkdir(mode=0o700, exist_ok=True)
+    st = BASE.lstat()
+    require(not BASE.is_symlink() and st.st_uid == os.getuid() and st.st_mode & 0o077 == 0, '临时目录权限异常')
+    with (BASE/'lock').open('a') as lock:
+        return process(method, data, lock)
+
+
+def process(method, data, lock):
+    busy = False
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        busy = True
+    job = read()
+    path = BASE/'image'
+    cfg = config()
+    if method == 'status':
+        if job['phase'] == 'downloading':
+            job['received'] = path.stat().st_size if path.exists() else 0
+            if not busy:
+                job = {'phase': 'failed', 'error': '下载已中断，请清理后重试'}
+        return dict(cfg, job=job)
+    require(not busy, '下载进行中，请稍后重试')
+    if method == 'discard':
+        path.unlink(missing_ok=True)
+        save({'phase': 'idle'})
+    elif method == 'configure':
+        require(job['phase'] != 'ready', '请先清理已下载的镜像')
+        repo, asset = data['repository'], data['asset']
+        validate(repo, asset)
+        for key, val in [('repository', repo), ('asset', asset), ('automatic', '1' if data['automatic'] else '0')]:
+            subprocess.run(['uci', 'set', CONFIG + key + '=' + val], check=True)
+        subprocess.run(['uci', 'commit', 'github_sysupgrade'], check=True)
+    elif method == 'download':
+        validate(data['repository'], data['asset'])
+        require(all(cfg[k] == data[k] for k in ('repository', 'asset')), '更新源已变化，请刷新')
+        require(re.fullmatch(NAME, data['tag']), '发布标签格式不支持')
+        require(0 < data['size'] <= LIMIT and shutil.disk_usage(BASE).free > data['size'] + 96*1024**2,
+                '临时空间不足或镜像超过 1 GiB')
+        require(job['phase'] != 'ready', '请先清理已下载的镜像')
+        path.unlink(missing_ok=True)
+        save(dict(data, phase='downloading'))
+        subprocess.Popen([sys.executable, '-I', __file__, 'worker', str(lock.fileno())],
+                         pass_fds=(lock.fileno(),), start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    elif method == 'prepare':
+        require(cfg['protected'] and job['phase'] == 'ready', '当前固件未接入分区保护或镜像未就绪')
+        require(all(job[k] == cfg[k] for k in ('repository', 'asset')), '更新源已变化')
+        require(job['sha256'] == data['sha256'] == checksum(path), '镜像校验失败')
+        require(not TARGET.exists(), '已有待刷写文件，请先取消原升级任务')
+        os.link(path, TARGET)
+        path.unlink()
+        save({'phase': 'idle'})
+        return {'size': job['size'], 'sha256sum': job['sha256']}
+    else:
+        raise ValueError('无效操作')
+    return {'ok': True}
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['list']:
+        print(json.dumps(METHODS))
+    elif sys.argv[1] == 'worker':
+        os.fstat(int(sys.argv[2]))
+        worker(read())
+    elif sys.argv[1] == 'call':
+        try:
+            print(json.dumps(handle(sys.argv[2], json.loads(sys.stdin.readline()))))
+        except Exception as exc:
+            print(json.dumps({'error': str(exc) if isinstance(exc, ValueError) else '操作失败，请检查权限和配置'}))

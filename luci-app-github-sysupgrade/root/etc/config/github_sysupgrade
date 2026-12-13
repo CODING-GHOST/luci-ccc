@@ -1,0 +1,4 @@
+config source 'main'
+	option repository ''
+	option asset ''
+	option automatic '0'

@@ -5,10 +5,11 @@
 | 插件 | 用途 | 当前验证范围 |
 | --- | --- | --- |
 | [luci-app-partition-manager](luci-app-partition-manager/) | 调整 ext4 数据分区的起点和容量，为固件扩容预留空间 | ImmortalWrt 25.12.2，x86-64，GPT |
+| [luci-app-github-sysupgrade](luci-app-github-sysupgrade/) | 查询 GitHub 固件、查看发行说明、下载和校验镜像 | ImmortalWrt 25.12.2，在线升级需配套分区保护 |
 
 ## 获取与构建
 
-GitHub Actions 的 **LuCI partition manager** 工作流运行测试并通过固定版本的 ImmortalWrt SDK 生成 APK。成功的任务在 Artifacts 中提供构建产物。安装前检查所用固件版本和软件源。自行构建需要 Linux x86-64、Docker、Bash 和网络。
+GitHub Actions 的 **LuCI plugins** 工作流运行测试并通过固定版本的 ImmortalWrt SDK 生成 APK。成功的任务在 Artifacts 中提供构建产物。安装前检查所用固件版本和软件源。自行构建需要 Linux x86-64、Docker、Bash 和网络。
 
 ```sh
 bash build-apk.sh output
@@ -22,6 +23,7 @@ bash build-apk.sh output
 
 ```sh
 python3 -m unittest discover -s tests -v
+node tests/github-sysupgrade.cjs
 node --check luci-app-partition-manager/htdocs/luci-static/resources/view/partition-manager.js
 ```
 
