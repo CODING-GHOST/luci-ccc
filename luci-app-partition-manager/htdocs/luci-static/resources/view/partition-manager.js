@@ -13,6 +13,10 @@ const preview = method('preview', fields);
 const start = method('start', fields.concat(['token','confirm','password']));
 const mib = n => (n / 1048576).toFixed(1) + ' MiB';
 const sector = n => mib(n * 512);
+const repository = 'https://github.com/CODING-GHOST/luci-ccc';
+const githubLink = (path, label) => E('a', {
+    href: repository + path, target: '_blank', rel: 'noopener noreferrer'
+}, label);
 const button = (caption, fn, style) => E('button', {
     type: 'button', class: 'btn cbi-button ' + (style || ''), click: fn
 }, caption);
@@ -39,8 +43,22 @@ return view.extend({
     render: function(data) {
         const i=data[0], details=E('div'), report=E('div'), controls=[];
         const box=E('div', {class:'cbi-map'}, [
-            E('h2',{},'分区管理'), report,
-            E('p',{},'调整系统盘第三分区，为后续固件升级留出连续空间。此操作不会安装固件或修改 EFI、根分区的大小。')
+            E('h2',{},'分区管理'),
+            E('p', {class:'cbi-map-descr'}, [
+                '移动或调整 GPT 系统盘上的第三个分区（ext4），为固件升级留出连续空间。当前 EFI 和根分区保持不变，固件需另行刷写。',
+                ' ', githubLink('/tree/main/luci-app-partition-manager#readme','使用说明 ↗'),
+                ' · ', githubLink('','GitHub 仓库 ↗')
+            ]),
+            report,
+            E('details',{style:'margin:1em 0'},[
+                E('summary',{style:'cursor:pointer;font-weight:600'},'操作步骤与填写示例'),
+                E('ol',{style:'padding-left:1.6em;line-height:1.8;list-style:decimal'},[
+                    E('li',{},'核对设备和挂载点，确认独立备份可用，并暂停对数据分区的写入。'),
+                    E('li',{},'例如，下一版固件使用 128 MiB EFI 和 4 GiB 根分区，升级后还想留出 4 GiB 空间，数据分区占满其余空间。依次填写 128、4096、4096、0。'),
+                    E('li',{},'点击“预览调整”查看新起点、移动方向和容量。预览不会写盘。确认风险并输入 root 密码后才会执行。'),
+                    E('li',{},'任务会卸载数据分区，完成后自动重启。期间请勿断电或刷机。重启后请核对任务结果、文件和挂载点，再升级固件。')
+                ])
+            ])
         ]);
         const update=s => {
             const active=!['idle','done','failed'].includes(s.phase);
@@ -60,16 +78,16 @@ return view.extend({
             box.appendChild(mapDisk(i,i));
             box.appendChild(E('p',{},'ext4 已使用约 '+mib(i.used)+'，分区起始扇区 '+i.start+'。'));
             const inputs=[
-                ['计划 EFI 大小',32,1024,128],
-                ['计划根分区大小',512,32768,4096],
-                ['升级后额外预留空间',0,1048576,4096],
-                ['数据分区容量（0 表示占满剩余空间）',0,2147483647,0]
-            ].map(([title,min,max,value]) => {
+                ['计划 EFI 大小',32,1024,128,'填写下一版固件的 EFI 分区大小。'],
+                ['计划根分区大小',512,32768,4096,'对应固件构建时的 ROOTFS 大小，1 GiB = 1024 MiB。'],
+                ['升级后额外预留空间',0,1048576,4096,'在系统与数据分区之间保留的空闲空间。填 0 表示不额外预留。'],
+                ['数据分区容量',0,2147483647,0,'填 0 使用全部剩余空间。指定容量时，未用空间将留在磁盘末尾。']
+            ].map(([title,min,max,value,hint]) => {
                 const input=E('input',{type:'number', min:min, max:max, step:1, required:true,
                     value:value, class:'cbi-input-text', input:() => details.replaceChildren()});
                 box.appendChild(E('div',{class:'cbi-value'},[
                     E('label',{class:'cbi-value-title'},title),
-                    E('div',{class:'cbi-value-field'},[input,' MiB'])
+                    E('div',{class:'cbi-value-field'},[input,' MiB',E('div',{class:'cbi-value-description'},hint)])
                 ]));
                 controls.push(input);
                 return input;
