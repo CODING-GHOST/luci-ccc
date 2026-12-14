@@ -1,34 +1,81 @@
 #!/usr/bin/env bash
 set -euo pipefail
 src="$(cd "$(dirname "$0")" && pwd)"
-out="${1:?Usage: build-apk.sh OUTPUT_DIRECTORY}"
+out="${1:?Usage: build-apk.sh OUTPUT_DIRECTORY [PLUGIN ...]}"
+shift
 sdk=immortalwrt/sdk:x86-64-openwrt-25.12.2@sha256:832638cc9b894f155c62abbca029e85b1ae1027575b4e308864897a935c17e87
+if (( $# == 0 )); then
+  set -- luci-app-partition-manager luci-app-github-sysupgrade luci-app-strongswan-manager
+fi
+mounts=()
+packages=()
+for pkg in "$@"; do
+  case "$pkg" in
+    luci-app-partition-manager|luci-app-github-sysupgrade|luci-app-strongswan-manager) ;;
+    *) echo "Unknown plugin: $pkg" >&2; exit 1 ;;
+  esac
+  if [[ " ${packages[*]} " != *" $pkg "* ]]; then
+    packages+=("$pkg")
+    mounts+=(--mount "type=bind,source=$src/$pkg,target=/tmp/$pkg,readonly")
+  fi
+done
+if [[ -n ${SDK_CACHE_DIR:-} ]]; then
+  mkdir -p "$SDK_CACHE_DIR"
+  mounts+=(--mount "type=bind,source=$SDK_CACHE_DIR,target=/tmp/luci-cache,readonly")
+fi
 mkdir -p "$out"
-container=$(docker create --mount "type=bind,source=$src/luci-app-partition-manager,target=/tmp/source,readonly" \
-  --mount "type=bind,source=$src/luci-app-github-sysupgrade,target=/tmp/github,readonly" \
-  --mount "type=bind,source=$src/luci-app-strongswan-manager,target=/tmp/strongswan,readonly" \
+container=$(docker create "${mounts[@]}" -e SDK_DOWNLOADS_HIT="${SDK_DOWNLOADS_HIT:-false}" \
   "$sdk" /bin/bash -ec '
     set -o pipefail
-    cp -R /tmp/source package/luci-app-partition-manager
-    cp -R /tmp/github package/luci-app-github-sysupgrade
-    cp -R /tmp/strongswan package/luci-app-strongswan-manager
-    ./scripts/feeds update -a
-    ./scripts/feeds install luci-base luci-mod-system curl python3 python3-ctypes strongswan
-    echo CONFIG_PACKAGE_luci-app-partition-manager=m >> .config
-    echo CONFIG_PACKAGE_luci-app-github-sysupgrade=m >> .config
-    echo CONFIG_PACKAGE_luci-app-strongswan-manager=m >> .config
+    deps=(luci-base python3)
+    for pkg in "$@"; do
+      cp -R "/tmp/$pkg" "package/$pkg"
+      case "$pkg" in
+        luci-app-partition-manager) deps+=(python3-ctypes) ;;
+        luci-app-github-sysupgrade) deps+=(luci-mod-system curl) ;;
+        luci-app-strongswan-manager) deps+=(strongswan) ;;
+      esac
+    done
+    if [[ -s /tmp/luci-cache/feeds.tar ]]; then
+      tar -xf /tmp/luci-cache/feeds.tar
+    else
+      ./scripts/feeds update -a
+      if [[ -d /tmp/luci-cache ]]; then
+        tar -cf /tmp/feeds.tar feeds
+      fi
+    fi
+    if [[ -s /tmp/luci-cache/dl.tar ]]; then
+      tar -xf /tmp/luci-cache/dl.tar
+    fi
+    ./scripts/feeds install "${deps[@]}"
+    for pkg in "$@"; do
+      echo "CONFIG_PACKAGE_$pkg=m" >> .config
+    done
     make defconfig
     mkdir /tmp/out
-    for pkg in luci-app-partition-manager luci-app-github-sysupgrade luci-app-strongswan-manager; do
+    for pkg in "$@"; do
       grep -Eq "^CONFIG_PACKAGE_$pkg=(m|y)$" .config
       make -j2 "package/$pkg/compile" V=s
       mapfile -t files < <(find bin/packages -type f -name "$pkg-*.apk")
       test "${#files[@]}" = 1
       cp "${files[0]}" /tmp/out/
     done
-  ')
+    if [[ -d /tmp/luci-cache && $SDK_DOWNLOADS_HIT != true ]]; then
+      tar -cf /tmp/dl.tar dl
+    fi
+  ' build-apk "${packages[@]}")
 trap 'docker rm -f "$container" >/dev/null' EXIT
 docker start -a "$container"
 test "$(docker inspect --format '{{.State.ExitCode}}' "$container")" = 0
 docker cp "$container:/tmp/out/." "$out/"
-sha256sum "$out"/luci-app-*.apk
+if [[ -n ${SDK_CACHE_DIR:-} ]]; then
+  if [[ ! -s $SDK_CACHE_DIR/feeds.tar ]]; then
+    docker cp "$container:/tmp/feeds.tar" "$SDK_CACHE_DIR/feeds.tar"
+  fi
+  if [[ ${SDK_DOWNLOADS_HIT:-false} != true ]]; then
+    docker cp "$container:/tmp/dl.tar" "$SDK_CACHE_DIR/dl.tar"
+  fi
+fi
+for pkg in "${packages[@]}"; do
+  sha256sum "$out"/"$pkg"-*.apk
+done

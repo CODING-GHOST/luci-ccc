@@ -10,10 +10,16 @@
 
 ## 获取与构建
 
-GitHub Actions 的 **LuCI plugins** 工作流运行测试并通过固定版本的 ImmortalWrt SDK 生成 APK。成功的任务在 Artifacts 中提供构建产物。安装前检查所用固件版本和软件源。自行构建需要 Linux x86-64、Docker、Bash 和网络。
+在 [LuCI plugins](https://github.com/CODING-GHOST/luci-ccc/actions/workflows/ci.yml) 点击 **Run workflow**，勾选一个或多个插件，默认全选。编译完成后在 **Artifacts → luci-ccc-x86-64** 下载本次选择的 APK。
+
+推送到 `main` 或提交 PR 时，工作流按变更目录选择插件。修改公共构建脚本或工作流会编译全部插件。只修改 Markdown、文档目录或测试时仅运行测试。所有构建均运行完整测试，并按固定的 SDK 和构建脚本缓存 feeds 与下载依赖。
+
+本地构建需要 Linux x86-64、Docker、Bash 和网络。省略插件名时编译全部，也可以在输出目录后指定一个或多个插件名。
 
 ```sh
 bash build-apk.sh output
+bash build-apk.sh output luci-app-strongswan-manager
+bash build-apk.sh output luci-app-partition-manager luci-app-github-sysupgrade
 ```
 
 在完整固件源码树中，也可以将所需的单个插件目录复制到 `package/` 后使用 `make menuconfig` 选择。不要将整个集合目录直接覆盖到设备根目录。
