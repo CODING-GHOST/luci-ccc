@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
 """LuCI rpcd backend for native strongSwan starter/stroke installations."""
 import fcntl
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -11,8 +12,16 @@ import sys
 import tempfile
 
 SECRETS = Path('/etc/ipsec.secrets')
+CONFIG = Path('/etc/ipsec.conf')
+INIT = '/etc/init.d/ipsec'
 LOCK = '/var/lock/strongswan-manager.lock'
-METHODS = {'status': {}, 'account': dict(action='', name='', kind='', password='', revision='')}
+METHODS = {
+    'status': {},
+    'account': dict(action='', name='', kind='', password='', revision=''),
+    'note': dict(user='', label='', revision=''),
+    'service': dict(action=''),
+    'pool': dict(name='', start='', end='', revision='')
+}
 NAME = r'[a-zA-Z0-9_][a-zA-Z0-9_.@-]{0,63}'
 ACCOUNT = re.compile(r'(' + NAME + r')[ \t]*:[ \t]*(XAUTH|EAP)[ \t]+"[^"\\\r\n]+"([ \t]*(?:#.*)?)', re.I | re.ASCII)
 
@@ -21,9 +30,9 @@ class Error(Exception):
     pass
 
 
-def command(*args):
+def command(*args, timeout=3):
     try:
-        result = subprocess.run(args, capture_output=True, timeout=3, stdin=subprocess.DEVNULL,
+        result = subprocess.run(args, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL,
                                 env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'})
         if result.returncode == 0:
             return result.stdout.decode('utf-8', 'replace')
@@ -42,28 +51,73 @@ def sessions(output):
         ike = re.match(r'\s*(.+?)\[(\d+)\]: (.*)', line)
         if ike:
             name, number, detail = ike.groups()
-            match = re.match(r'ESTABLISHED (.+?) ago, .*?\.\.\.([^\s\[]+)', detail)
+            match = re.match(r'ESTABLISHED (.+?) ago, .*?\.\.\.([^\s\[]+)(?:\[(.*)\])?', detail)
             if match:
                 row = dict(name=name, id=number, age=match[1], peer=match[2], user='',
-                           rx=0, tx=0, counters=False, children=0, addresses=[])
+                           identity=match[3] or '', auth='', ike='', proposal='', udp=False,
+                           rx=0, tx=0, counters=False, children=0, addresses=[],
+                           rxPackets=None, txPackets=None, rxIdle=None, txIdle=None)
                 rows.append(row)
             elif detail.startswith(('CONNECTING', 'REKEYING', 'DELETING')):
                 row = None
             elif row and row['id'] == number:
-                user = re.search(r"Remote (?:XAuth|EAP) identity:\s*['\"]?([^'\"]+)", detail, re.I)
+                user = re.search(r"Remote (XAuth|EAP) identity:\s*['\"]?([^'\"]+)", detail, re.I)
                 if user:
-                    row['user'] = user[1]
+                    row['auth'], row['user'] = user.groups()
+                elif detail.startswith('IKE proposal:'):
+                    row['proposal'] = detail.partition(':')[2].strip()
+                elif re.match(r'IKEv[12] SPIs:', detail):
+                    row['ike'] = detail.split()[0]
             continue
         if not row or not re.match(r'\s*.+\{\d+\}:', line):
             continue
         if 'INSTALLED,' in line:
             row['children'] += 1
+            row['udp'] |= 'ESP in UDP' in line
         if ' === ' in line:
             row['addresses'].append(line.split(' === ', 1)[1].strip())
-        for count, direction in re.findall(r'(\d+) bytes_([io])\b', line):
+        for count, direction, packets, idle in re.findall(
+                r'(\d+) bytes_([io])\b(?: \((\d+) pkts?(?:, (\d+)s ago)?\))?', line):
+            key = 'rx' if direction == 'i' else 'tx'
             row['counters'] = True
-            row['rx' if direction == 'i' else 'tx'] += int(count)
+            row[key] += int(count)
+            if packets:
+                row[key + 'Packets'] = (row[key + 'Packets'] or 0) + int(packets)
+            if idle:
+                previous = row[key + 'Idle']
+                row[key + 'Idle'] = int(idle) if previous is None else min(previous, int(idle))
     return dict(online=True, up=int(summary[1]), connecting=int(summary[2]), sessions=rows)
+
+
+NOTE = re.compile(r' # luci-device: ([^#\r\n]{1,64})$')
+
+
+def label_from_comment(comment):
+    match = NOTE.search(comment)
+    return match[1] if match else ''
+
+
+def edit_note(data, params):
+    entries, warning = accounts(data)
+    if warning:
+        raise Error(warning)
+    user = params.get('user', '')
+    record = entries.get(user.lower())
+    if not record or record[1] != user:
+        raise Error('账号或备注已变化，请刷新。')
+    label = params.get('label', '').strip()
+    if len(label) > 64 or '#' in label or not label.isprintable():
+        raise Error('备注限 64 个可见字符，不能包含 #。')
+    lines = data.split(b'\n')
+    index = record[0]
+    line = lines[index].decode('utf-8', 'surrogateescape')
+    suffix = '\r' if line.endswith('\r') else ''
+    comment = record[3]
+    line = line.rstrip('\r').removesuffix(comment) + NOTE.sub('', comment)
+    if label:
+        line += ' # luci-device: ' + label
+    lines[index] = (line + suffix).encode('utf-8', 'surrogateescape')
+    return b'\n'.join(lines)
 
 
 def accounts(data):
@@ -92,24 +146,192 @@ def revision(info):
     return f'{info.st_ino}:{info.st_mtime_ns}:{info.st_size}'
 
 
+def running(service):
+    query = json.dumps({'name': service})
+    output = command('/bin/ubus', 'call', 'service', 'list', query)
+    if output is None:
+        return None
+    services = json.loads(output)
+    return any(i.get('running') for i in services.get(service, {}).get('instances', {}).values())
+
+
+def service_warning():
+    if not os.access(INIT, os.X_OK):
+        return '未找到原生 ipsec 启动脚本。'
+    if running('ipsec-vpnd') is not False:
+        return 'ipsec-vpnd 正在运行或无法确认其状态，已暂停管理。'
+    return ''
+
+
+def service(action):
+    if action not in ('start', 'stop', 'restart', 'enable', 'disable'):
+        raise Error('未知服务操作。')
+    warning = service_warning()
+    if warning:
+        raise Error(warning)
+    active = running('ipsec')
+    if active is None:
+        raise Error('无法读取服务状态。')
+    if (action == 'start' and active) or (action in ('stop', 'restart') and not active):
+        raise Error('服务状态已变化，请刷新。')
+    if command(INIT, action, timeout=12) is None:
+        raise Error('服务命令失败或超时，请刷新并检查系统日志。')
+    if action in ('enable', 'disable') and (command(INIT, 'enabled') is not None) != (action == 'enable'):
+        raise Error('开机启动设置未生效。')
+    return {'ok': True}
+
+
+POOL_LINE = re.compile(r'([ \t]+rightsourceip[ \t]*=[ \t]*)([0-9.]+)-([0-9.]+)([ \t]*(?:#.*)?)')
+
+
+def parse_pools(data):
+    pools = []
+    names = set()
+    current = None
+    for index, raw in enumerate(data.split(b'\n')):
+        line = raw.rstrip(b'\r').decode('utf-8', 'surrogateescape')
+        code = line.partition('#')[0].strip()
+        if not code:
+            continue
+        if re.match(r'include\s+', code):
+            path = code.split(None, 1)[1]
+            if path != '/var/ipsec/ipsec.conf' or (Path(path).exists() and Path(path).stat().st_size):
+                raise Error('存在外部连接配置，请在原配置中管理地址池。')
+            current = None
+        elif re.match(r'conn\s+', code):
+            current = code.split(None, 1)[1]
+            if current in names:
+                raise Error('存在重名连接，请检查 ipsec.conf。')
+            names.add(current)
+        elif re.match(r'also\s*=', code):
+            raise Error('连接使用继承配置，请在原配置中管理地址池。')
+        elif re.match(r'rightsourceip\s*=', code):
+            match = POOL_LINE.fullmatch(line)
+            if not match or not current or not re.fullmatch(NAME, current):
+                raise Error('仅支持独立连接中明确的 IPv4 起止地址。')
+            if any(p['name'] == current for p in pools):
+                raise Error('同一连接配置了多个地址池，请在原配置中编辑。')
+            try:
+                first, last = map(ipaddress.IPv4Address, match.group(2, 3))
+            except ValueError:
+                raise Error('现有地址池格式无效。')
+            if first > last:
+                raise Error('现有地址池起止顺序错误。')
+            pools.append(dict(name=current, start=str(first), end=str(last), line=index))
+        elif not line[0].isspace():
+            current = None
+    return pools
+
+
+def read_pools():
+    info = CONFIG.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != 0
+            or info.st_mode & 0o022):
+        raise Error('ipsec.conf 必须为 root 所有的独立文件，且组和其他用户不可写。')
+    data = CONFIG.read_bytes()
+    return data, parse_pools(data), revision(info)
+
+
+def check_lan(first, last):
+    address = command('/sbin/uci', '-q', 'get', 'network.lan.ipaddr')
+    mask = command('/sbin/uci', '-q', 'get', 'network.lan.netmask')
+    dhcp = command('/bin/ubus', 'call', 'uci', 'get', '{"config":"dhcp"}')
+    if not address or not dhcp:
+        raise Error('无法核对 LAN 和 DHCP 设置。')
+    try:
+        address = address.strip()
+        if '/' not in address:
+            address += '/' + (mask or '').strip()
+        lan = ipaddress.IPv4Interface(address)
+        network = lan.network
+        if first not in network or last not in network:
+            raise Error('此页面仅支持 LAN 所在子网的地址池。')
+        if first == network.network_address or last == network.broadcast_address or first <= lan.ip <= last:
+            raise Error('地址池包含网络地址、广播地址或路由器地址。')
+        for section in json.loads(dhcp)['values'].values():
+            if section['.type'] == 'host':
+                for ip in str(section.get('ip', '')).split():
+                    if ip != 'ignore' and ':' not in ip and first <= ipaddress.IPv4Address(ip) <= last:
+                        raise Error('地址池与静态 DHCP 租约冲突。')
+            if section['.type'] != 'dhcp' or section.get('interface') != 'lan':
+                continue
+            if section.get('ignore') == '1' or section.get('dhcpv4') == 'disabled':
+                continue
+            start = network.network_address + int(section.get('start', 100))
+            end = start + int(section.get('limit', 150)) - 1
+            if first <= end and start <= last:
+                raise Error(f'地址池与 LAN DHCP 范围 {start}–{end} 重叠。')
+    except (ValueError, KeyError, TypeError):
+        raise Error('无法识别 LAN 或 DHCP 地址配置。')
+
+
+def save_pool(params):
+    warning = service_warning()
+    if warning:
+        raise Error(warning)
+    data, pools, rev = read_pools()
+    if rev != params.get('revision'):
+        raise Error('地址池配置已变化，请刷新。')
+    selected = next((p for p in pools if p['name'] == params.get('name')), None)
+    if not selected:
+        raise Error('未找到对应地址池。')
+    try:
+        first = ipaddress.IPv4Address(params.get('start', ''))
+        last = ipaddress.IPv4Address(params.get('end', ''))
+    except ValueError:
+        raise Error('请输入有效的 IPv4 地址。')
+    if first > last:
+        raise Error('起始地址不能大于结束地址。')
+    check_lan(first, last)
+    for pool in pools:
+        if pool is not selected and first <= ipaddress.IPv4Address(pool['end']) and last >= ipaddress.IPv4Address(pool['start']):
+            raise Error('地址池与其他连接重叠。')
+    lines = data.split(b'\n')
+    index = selected['line']
+    old = lines[index]
+    text = old.rstrip(b'\r').decode('utf-8', 'surrogateescape')
+    match = POOL_LINE.fullmatch(text)
+    if not match or match.group(2, 3) != (selected['start'], selected['end']):
+        raise Error('无法安全定位地址池，请检查配置文件。')
+    new = f'{match[1]}{first}-{last}{match[4]}'.encode('utf-8', 'surrogateescape')
+    lines[index] = new + (b'\r' if old.endswith(b'\r') else b'')
+    if lines[index] != old:
+        replace(b'\n'.join(lines), data, CONFIG, rev)
+    return {'ok': True}
+
+
 def state():
-    result = sessions(command('/usr/sbin/ipsec', 'statusall') or '')
+    output = command('/usr/sbin/ipsec', 'statusall') or ''
+    result = sessions(output)
+    result['running'] = running('ipsec')
+    result['serviceWarning'] = service_warning()
+    if result['running'] is None:
+        result['serviceWarning'] = '无法获取原生 ipsec 服务状态。'
+    result['enabled'] = command(INIT, 'enabled') is not None
+    result['poolStats'] = [dict(pool=name, size=int(size), online=int(up), offline=int(down))
+                           for name, size, up, down in re.findall(
+                               r'^\s*([0-9a-fA-F.:/-]+):\s*(\d+)/(\d+)/(\d+)\s*$', output, re.M)]
+    result['pools'], result['poolRevision'], result['poolWarning'] = [], '', ''
+    try:
+        _, result['pools'], result['poolRevision'] = read_pools()
+    except (Error, OSError) as exc:
+        result['poolWarning'] = str(exc) if isinstance(exc, Error) else '无法读取 ipsec.conf。'
     result.update(accounts=[], warning='', revision='')
     if not SECRETS.is_file() or SECRETS.is_symlink():
         result['warning'] = '未找到常规 ipsec.secrets 文件。'
         return result
     info = SECRETS.stat()
     entries, warning = accounts(SECRETS.read_bytes())
-    result['accounts'] = [dict(name=name, kind=kind) for _, name, kind, _ in entries.values()]
+    for _, name, kind, comment in entries.values():
+        item = dict(name=name, kind=kind)
+        if label_from_comment(comment):
+            item['label'] = label_from_comment(comment)
+        result['accounts'].append(item)
     result['revision'] = revision(info)
-    def running(service):
-        query = json.dumps({'name': service})
-        services = json.loads(command('/bin/ubus', 'call', 'service', 'list', query) or '{}')
-        return any(i.get('running') for i in services.get(service, {}).get('instances', {}).values())
-    if not result['online'] or not running('ipsec'):
+    if not result['online'] or not result['running']:
         warning = '未检测到运行中的原生 ipsec 服务或 stroke 接口。'
-    elif running('ipsec-vpnd'):
-        warning = 'ipsec-vpnd 正在管理配置，请勿同时编辑。'
+    elif result['serviceWarning']:
+        warning = result['serviceWarning']
     elif info.st_nlink != 1 or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o600:
         warning = '仅允许编辑 root 所有、权限 0600 的独立认证文件。'
     result['warning'] = warning
@@ -141,21 +363,27 @@ def edit(data, action, name, kind, password):
     return b'\n'.join(lines)
 
 
-def replace(data, expected):
-    with tempfile.NamedTemporaryFile(dir=SECRETS.parent, delete=False) as f:
+def replace(data, expected, path, expected_revision):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
         temp = Path(f.name)
         try:
             f.write(data)
+            info = path.lstat()
+            if revision(info) != expected_revision or not stat.S_ISREG(info.st_mode):
+                raise Error('文件已变化，请刷新。')
+            os.fchown(f.fileno(), info.st_uid, info.st_gid)
+            os.fchmod(f.fileno(), stat.S_IMODE(info.st_mode))
             f.flush()
             os.fsync(f.fileno())
-            if SECRETS.is_symlink() or SECRETS.read_bytes() != expected:
-                raise Error('认证文件已被其他程序修改，请刷新后核对。')
-            os.replace(temp, SECRETS)
+            if path.read_bytes() != expected or revision(path.lstat()) != expected_revision:
+                raise Error('文件已被其他程序修改，请刷新后核对。')
+            os.replace(temp, path)
+            return revision(os.fstat(f.fileno()))
         finally:
             temp.unlink(missing_ok=True)
 
 
-def update(params):
+def update(params, *, note=False):
     with open(LOCK, 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         status = state()
@@ -166,10 +394,15 @@ def update(params):
         old = SECRETS.read_bytes()
         if revision(SECRETS.lstat()) != status['revision']:
             raise Error('认证文件已变化，请刷新后重试。')
+        if note:
+            new = edit_note(old, params)
+            if new != old:
+                replace(new, old, SECRETS, status['revision'])
+            return {'ok': True}
         new = edit(old, **{key: params.get(key, '') for key in ('action', 'name', 'kind', 'password')})
-        replace(new, old)
+        updated = replace(new, old, SECRETS, status['revision'])
         if command('/usr/sbin/ipsec', 'rereadsecrets') is None:
-            replace(old, new)
+            replace(old, new, SECRETS, updated)
             if command('/usr/sbin/ipsec', 'rereadsecrets') is None:
                 raise Error('已恢复原文件，重载仍失败，请核对服务。')
             raise Error('重载失败，已恢复原文件。')
@@ -184,8 +417,13 @@ if __name__ == '__main__':
             data = json.loads(sys.stdin.readline())
             if sys.argv[2] == 'status':
                 print(json.dumps(state()))
-            elif sys.argv[2] == 'account':
-                print(json.dumps(update(data)))
+            elif sys.argv[2] in ('account', 'note'):
+                print(json.dumps(update(data, note=sys.argv[2] == 'note')))
+            elif sys.argv[2] in ('service', 'pool'):
+                with open(LOCK, 'a') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    result = service(data.get('action')) if sys.argv[2] == 'service' else save_pool(data)
+                    print(json.dumps(result))
             else:
                 raise Error('未知操作。')
         except Error as exc:

@@ -17,6 +17,7 @@ jobs:
           python3 -B -m unittest discover -s tests -v
           node --check luci-app-partition-manager/htdocs/luci-static/resources/view/partition-manager.js
           node --check luci-app-strongswan-manager/htdocs/luci-static/resources/view/strongswan-manager.js
+          node tests/strongswan-manager.cjs
           node tests/github-sysupgrade.cjs
           node tests/partition-resume.cjs
       - name: Package ImmortalWrt 25.12.2 x86-64 APK

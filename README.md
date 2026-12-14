@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | [luci-app-partition-manager](luci-app-partition-manager/) | 调整 ext4 数据分区的起点和容量，为固件扩容预留空间 | ImmortalWrt 25.12.2，x86-64，GPT |
 | [luci-app-github-sysupgrade](luci-app-github-sysupgrade/) | 查询 GitHub 固件、查看发行说明、下载和校验镜像 | ImmortalWrt 25.12.2，在线升级需配套分区保护 |
-| [luci-app-strongswan-manager](luci-app-strongswan-manager/) | 查看原生 IPsec 在线连接、流量及管理 XAuth/EAP 账号 | strongSwan starter + stroke，ImmortalWrt 25.12.2 |
+| [luci-app-strongswan-manager](luci-app-strongswan-manager/) | 管理原生 IPsec 服务、虚拟 IP 地址池和账号，查看连接详情与设备备注 | strongSwan starter + stroke，ImmortalWrt 25.12.2 |
 
 ## 获取与构建
 
