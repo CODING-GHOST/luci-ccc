@@ -7,14 +7,20 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
+import time
 
 BASE = Path('/tmp/github-sysupgrade')
+TOKEN = Path('/etc/luci-ccc/github.token')
 META = Path('/www/router-release.json')
 TARGET = Path('/tmp/firmware.bin')
 CONFIG = 'github_sysupgrade.main.'
 METHODS = {'status': {}, 'configure': {'repository': 'str', 'asset': 'str', 'automatic': False},
+           'credential': {'token': 'str', 'clear': False},
+           'releases': {'repository': 'str', 'asset': 'str', 'query': 'str', 'tag': 'str'},
            'download': {'repository': 'str', 'asset': 'str', 'tag': 'str', 'size': 0, 'digest': 'str'},
            'discard': {}, 'prepare': {'sha256': 'str'}}
 REPO = r'[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}'
@@ -44,6 +50,113 @@ def validate(repository, asset):
     require(re.fullmatch(IMAGE, asset), '请输入确切的 .img.gz、.img、.bin 或 .itb 文件名')
 
 
+def private(path, kind):
+    st = path.lstat()
+    require(kind(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077,
+            '共享 Token 文件或目录权限异常')
+
+
+def checked_token(value):
+    require(re.fullmatch(r'[A-Za-z0-9_]{20,255}', value), 'GitHub Token 格式错误')
+    return value
+
+
+def read_token():
+    try:
+        private(TOKEN.parent, stat.S_ISDIR)
+        private(TOKEN, stat.S_ISREG)
+        return checked_token(TOKEN.read_bytes().removesuffix(b'\n').decode('ascii'))
+    except FileNotFoundError:
+        return ''
+
+
+def credential(token, clear):
+    if not clear:
+        checked_token(token)
+    TOKEN.parent.mkdir(mode=0o700, exist_ok=True)
+    private(TOKEN.parent, stat.S_ISDIR)
+    if clear:
+        TOKEN.unlink(missing_ok=True)
+    else:
+        f = tempfile.NamedTemporaryFile(dir=TOKEN.parent, delete=False)
+        tmp = Path(f.name)
+        try:
+            with f:
+                f.write((token + '\n').encode('ascii'))
+            tmp.replace(TOKEN)
+        finally:
+            tmp.unlink(missing_ok=True)
+    for key in ('latest', 'history'):
+        (BASE/key).unlink(missing_ok=True)
+    return {'ok': True, 'configured': not clear}
+
+
+def release_data(url, token, ipv4):
+    # No redirects on authenticated requests. Keep credentials out of argv.
+    args = ['curl', '-q', '-fsS', '--proto', '=https', '--max-time', '4',
+            '--max-filesize', '4194304', '-w', '%{http_code}']
+    if ipv4:
+        args.append('-4')
+    if token:
+        args.extend(['--header', '@-'])
+    result = subprocess.run(args + [url], input=('Authorization: Bearer ' + token + '\n').encode() if token else b'',
+                            capture_output=True, check=True, timeout=6)
+    require(result.stdout.endswith(b'200'), 'GitHub API 响应异常')
+    return json.loads(result.stdout[:-3])
+
+
+def compact(raw, asset, history, tag):
+    items = []
+    for v in (raw[:30] if history else [raw]):
+        if v.get('draft') or v.get('prerelease') or not re.fullmatch(NAME, v['tag_name']):
+            continue
+        if tag and v['tag_name'] != tag:
+            continue
+        files = [{k: a.get(k) for k in ('name', 'size', 'digest')} for a in v['assets']
+                 if a['name'] in (asset, asset + '.sha256')]
+        body = v.get('body') or ''
+        limit = 1800 if history else 16000
+        items.append(dict(tag_name=v['tag_name'], name=(v.get('name') or '')[:200],
+                          published_at=v.get('published_at'), assets=files,
+                          body=body[:limit] + ('…（完整说明见 Release）' if len(body) > limit else '')))
+    require(history or items, '未找到正式版')
+    return items if history else items[0]
+
+
+def releases(cfg, repository, asset, query, tag):
+    validate(repository, asset)
+    require((repository, asset) == (cfg['repository'], cfg['asset']), '更新源已变化，请刷新')
+    paths = {'latest': '/latest', 'history': '?per_page=30', 'tag': '/tags/' + tag}
+    require(query in paths and (re.fullmatch(NAME, tag) if query == 'tag' else not tag), '无效查询')
+    url = 'https://api.github.com/repos/' + repository + '/releases' + paths[query]
+    cache = BASE/query
+    try:
+        token = read_token()
+    except (OSError, ValueError):
+        token = ''
+    for retry in (False, True):
+        try:
+            raw = release_data(url, '' if retry else token, retry)
+            data = compact(raw, asset, query == 'history', tag)
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
+            continue
+        if query != 'tag':
+            try:
+                cache.write_text(json.dumps([repository, asset, data], ensure_ascii=False))
+            except OSError:
+                pass
+        return dict(data=data, source='ipv4' if retry else 'token' if token else 'anonymous')
+    if query != 'tag' and cache.is_file():
+        try:
+            stamp = int(cache.stat().st_mtime)
+            repo, name, data = json.loads(cache.read_text())
+            if (repo, name) == (repository, asset) and 0 <= time.time() - stamp < 86400:
+                return dict(data=data, source='cache', timestamp=stamp)
+        except (OSError, ValueError, TypeError):
+            pass
+    return {'error': '路由器无法查询 GitHub'}
+
+
 def save(job):
     tmp = BASE/'next'
     tmp.write_text(json.dumps(job))
@@ -65,9 +178,16 @@ def checksum(path):
 
 
 def fetch(url, dest, size):
-    subprocess.run(['curl', '-q', '-fsSL', '--proto', '=https', '--proto-redir', '=https',
+    args = ['curl', '-q', '-fsSL', '--proto', '=https', '--proto-redir', '=https',
                     '--max-redirs', '5', '--connect-timeout', '12', '--max-time', '900',
-                    '--max-filesize', str(size), '-o', str(dest), url], check=True)
+                    '--max-filesize', str(size), '-o', str(dest), url]
+    try:
+        subprocess.run(args, check=True)
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode not in (6, 7, 18, 28, 35, 52, 55, 56):
+            raise
+        dest.unlink(missing_ok=True)
+        subprocess.run(args[:2] + ['-4'] + args[2:], check=True)
 
 
 def worker(job):
@@ -114,8 +234,16 @@ def process(method, data, lock):
             job['received'] = path.stat().st_size if path.exists() else 0
             if not busy:
                 job = {'phase': 'failed', 'error': '下载已中断，请清理后重试'}
-        return dict(cfg, job=job)
+        try:
+            configured = bool(read_token())
+        except (OSError, ValueError):
+            configured = None
+        return dict(cfg, job=job, configured=configured)
     require(not busy, '下载进行中，请稍后重试')
+    if method == 'credential':
+        return credential(**data)
+    if method == 'releases':
+        return releases(cfg, **data)
     if method == 'discard':
         path.unlink(missing_ok=True)
         save({'phase': 'idle'})

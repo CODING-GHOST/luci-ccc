@@ -58,7 +58,7 @@ return view.extend({
             E('h2',{},'分区管理'),
             E('p', {class:'cbi-map-descr'}, [
                 '移动或调整 GPT 系统盘上的第三个分区（ext4），为固件升级留出连续空间。当前 EFI 和根分区保持不变，固件需另行刷写。',
-                ' ', githubLink('/tree/main/luci-app-partition-manager#readme','使用说明 ↗'),
+                ' (来自 CCC) ', githubLink('/tree/main/luci-app-partition-manager#readme','使用说明 ↗'),
                 ' · ', githubLink('','GitHub 仓库 ↗')
             ]),
             report,

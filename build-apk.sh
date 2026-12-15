@@ -5,20 +5,28 @@ out="${1:?Usage: build-apk.sh OUTPUT_DIRECTORY [PLUGIN ...]}"
 shift
 sdk=immortalwrt/sdk:x86-64-openwrt-25.12.2@sha256:832638cc9b894f155c62abbca029e85b1ae1027575b4e308864897a935c17e87
 if (( $# == 0 )); then
-  set -- luci-app-partition-manager luci-app-github-sysupgrade luci-app-strongswan-manager
+  for makefile in "$src"/luci-app-*/Makefile; do
+    [[ -f "$makefile" ]] || { echo "No LuCI plugins found" >&2; exit 1; }
+    dir=${makefile%/Makefile}
+    set -- "$@" "${dir##*/}"
+  done
 fi
 mounts=()
 packages=()
 for pkg in "$@"; do
-  case "$pkg" in
-    luci-app-partition-manager|luci-app-github-sysupgrade|luci-app-strongswan-manager) ;;
-    *) echo "Unknown plugin: $pkg" >&2; exit 1 ;;
-  esac
+  if [[ ! "$pkg" =~ ^luci-app-[a-z0-9][a-z0-9_-]*$ || ! -f "$src/$pkg/Makefile" ]]; then
+    echo "Unknown plugin: $pkg" >&2
+    exit 1
+  fi
   if [[ " ${packages[*]} " != *" $pkg "* ]]; then
     packages+=("$pkg")
     mounts+=(--mount "type=bind,source=$src/$pkg,target=/tmp/$pkg,readonly")
   fi
 done
+if [[ $out == --list ]]; then
+  printf '%s\n' "${packages[@]}"
+  exit 0
+fi
 if [[ -n ${SDK_CACHE_DIR:-} ]]; then
   mkdir -p "$SDK_CACHE_DIR"
   mounts+=(--mount "type=bind,source=$SDK_CACHE_DIR,target=/tmp/luci-cache,readonly")
@@ -56,7 +64,7 @@ container=$(docker create "${mounts[@]}" -e SDK_DOWNLOADS_HIT="${SDK_DOWNLOADS_H
     for pkg in "$@"; do
       grep -Eq "^CONFIG_PACKAGE_$pkg=(m|y)$" .config
       make -j2 "package/$pkg/compile" V=s
-      mapfile -t files < <(find bin/packages -type f -name "$pkg-*.apk")
+      mapfile -t files < <(find bin/packages -type f -name "$pkg-[0-9]*.apk")
       test "${#files[@]}" = 1
       cp "${files[0]}" /tmp/out/
     done

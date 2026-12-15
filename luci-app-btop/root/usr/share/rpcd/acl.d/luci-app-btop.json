@@ -1,0 +1,7 @@
+{
+  "luci-app-btop": {
+    "description": "Monitor resource usage and request process termination",
+    "read": { "ubus": { "ccc.btop": [ "snapshot" ] } },
+    "write": { "ubus": { "ccc.btop": [ "terminate" ] } }
+  }
+}

@@ -7,6 +7,8 @@
 const board = rpc.declare({ object: 'system', method: 'board' });
 const method = (method, params) => rpc.declare({ object: 'github.sysupgrade', method, params: params || [] });
 const status = method('status');
+const credential = method('credential', ['token', 'clear']);
+const lookup = method('releases', ['repository', 'asset', 'query', 'tag']);
 const configure = method('configure', ['repository', 'asset', 'automatic']);
 const download = method('download', ['repository', 'asset', 'tag', 'size', 'digest']);
 const discard = method('discard');
@@ -16,6 +18,14 @@ const button = (label, fn, style) => E('button', {
     type: 'button', class: 'btn cbi-button ' + (style || ''), click: ui.createHandlerFn(null, fn)
 }, label);
 const mib = n => (n / 1048576).toFixed(1) + ' MiB';
+function buildTime(installed) {
+    if (installed.built_at) return installed.built_at;
+    // Older ImageBuilder releases use YYYY.MM.DD-HHMM-runID in UTC.
+    const match = /^(\d{4})\.(\d\d)\.(\d\d)-(\d\d)(\d\d)-\d+$/.exec(installed.tag || '');
+    if (!match || installed.repository !== 'CODING-GHOST/ImmortalWrt-x86-ImageBuilder') return null;
+    const date = new Date(Date.UTC(+match[1], +match[2]-1, +match[3], +match[4], +match[5]));
+    return date.toLocaleString('sv-SE', { timeZone: 'Asia/Shanghai' }).slice(0, 16) + ' UTC+8（根据构建标签）';
+}
 const releases = repo => 'https://github.com/' + repo + '/releases';
 const page = (repo, tag) => releases(repo) + '/tag/' + encodeURIComponent(tag);
 const row = (label, value) => E('div', { class: 'cbi-value' }, [
@@ -48,7 +58,7 @@ function notes(body) {
     return E('div', { style: 'max-height:26em;overflow:auto;overflow-wrap:anywhere;line-height:1.65' }, nodes);
 }
 
-async function query(repo, path) {
+async function browserQuery(repo, path) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15000);
     try {
@@ -68,6 +78,7 @@ return view.extend({
         if (cfg.error || !cfg.job) return E('p', {}, [text(cfg.error || '无法读取更新服务，请检查 rpcd。')]);
         const repo = cfg.repository, asset = cfg.asset, installed = cfg.installed || {};
         const current = installed.tag && installed.repository;
+        const built = buildTime(installed);
         let resume;
         try {
             const saved = JSON.parse(sessionStorage.getItem('router.upgrade.plan'));
@@ -76,6 +87,26 @@ return view.extend({
                 resume = saved.github;
         } catch {}
         const writable = L.hasViewPermission();
+        const secret = E('input', { type: 'password', class: 'cbi-input-text', autocomplete: 'new-password',
+            placeholder: '留空保留原值', maxlength: 255, spellcheck: 'false' });
+        const tokenState = E('span', { 'aria-live': 'polite' });
+        function showToken(value) {
+            tokenState.textContent = value === null ? '文件或权限异常，当前匿名查询' : value ? '已配置' : '未配置';
+        }
+        showToken(cfg.configured);
+        async function updateToken(clear) {
+            const value = clear ? '' : secret.value.trim();
+            if (!clear && !value) return notify('请先输入 Token，原值未修改。');
+            if (clear && !window.confirm('清除所有 luci-ccc 插件共享的 GitHub Token？')) return;
+            secret.value = '';
+            try {
+                const result = await credential(value, clear);
+                if (!result.ok) return notify(result.error || '保存失败');
+                cfg.configured = result.configured;
+                showToken(result.configured);
+                ui.addNotification(null, E('p', {}, clear ? '共享 Token 已清除。' : '共享 Token 已保存，请检查更新以验证。'), 'info');
+            } catch { notify('操作失败，请刷新并检查 Token 状态。'); }
+        }
         const source = E('input', { type: 'text', class: 'cbi-input-text', placeholder: 'owner/repo', value: repo });
         const filename = E('input', { type: 'text', class: 'cbi-input-text', placeholder: 'firmware.img.gz', value: asset });
         const auto = E('input', { type: 'checkbox' });
@@ -90,7 +121,12 @@ return view.extend({
             E('summary', { style: 'cursor:pointer;font-weight:600' }, '更新设置'),
             row('GitHub 公开仓库', [source]), row('镜像文件名', [filename]),
             row('自动检查', [E('label', {}, [auto, ' 打开本页时查询最新正式版'])]),
-            E('p', {}, '仅使用信任的仓库。镜像需配套同名 .sha256 文件。保存设置不会刷写固件。'), save
+            E('p', {}, '仅使用信任的仓库。镜像需配套同名 .sha256 文件。保存设置不会刷写固件。'), save,
+            E('h4', {}, 'luci-ccc 共享凭据'),
+            row('GitHub Token', writable ? [secret, '　', tokenState] : [tokenState]),
+            E('p', {}, '可选，用于缓解 API 限流。请通过 HTTPS 输入仅可读取公开仓库的 Token。单独保存到路由器后不回显。'),
+            ...(writable ? [button('保存 Token', () => updateToken(false)), '　',
+                button('清除 Token', () => updateToken(true), 'cbi-button-negative')] : [])
         ]);
         settings.open = !repo || !asset;
         save.disabled = !writable;
@@ -161,33 +197,66 @@ return view.extend({
         selector.addEventListener('change', showVersion);
         const message = E('p', { 'aria-live': 'polite' });
         const check = button('检查更新', async () => {
+            const sources = new Set();
+            let cachedLatest = false;
+            async function query(kind, tag = '') {
+                let result;
+                if (writable) {
+                    try { result = await lookup(repo, asset, kind, tag); } catch {}
+                }
+                if (result?.data && result.source !== 'cache') {
+                    sources.add(result.source === 'token' ? '路由器（Token）' :
+                        result.source === 'ipv4' ? '路由器（IPv4 匿名重试）' : '路由器（匿名）');
+                    return result.data;
+                }
+                try {
+                    const path = kind === 'latest' ? '/latest' : kind === 'history' ? '?per_page=30' : '/tags/' + encodeURIComponent(tag);
+                    const data = await browserQuery(repo, path);
+                    sources.add('浏览器（匿名）');
+                    return data;
+                } catch (e) {
+                    if (result?.source !== 'cache') throw e;
+                    if (kind === 'latest') cachedLatest = true;
+                    sources.add((kind === 'latest' ? '版本' : '历史') + '缓存 ' + new Date(result.timestamp * 1000).toLocaleString());
+                    return result.data;
+                }
+            }
             message.textContent = '正在查询 GitHub…';
             dom.content(panel, []);
             dom.content(selector, []);
             try {
-                const latest = await query(repo, '/latest');
+                const latest = await query('latest');
                 versions = [latest];
                 let warning = '';
                 try {
-                    const history = await query(repo, '?per_page=30');
+                    const history = await query('history');
                     versions.push(...history.filter(v => !v.draft && !v.prerelease && v.tag_name !== latest.tag_name));
                 } catch { warning = '　历史版本暂不可用。'; }
                 if (resume && !versions.some(v => v.tag_name === resume.tag)) {
-                    const prior = await query(repo, '/tags/' + encodeURIComponent(resume.tag));
+                    const prior = await query('tag', resume.tag);
                     if (prior.tag_name !== resume.tag || prior.draft || prior.prerelease)
                         throw new Error('原版本不再是正式发行版。');
                     versions.push(prior);
                 }
                 versions.forEach((v, i) => selector.appendChild(E('option', { value: String(i) },
-                    [text(v.tag_name + (i === 0 ? '（最新）' : '') + (current === repo && installed.tag === v.tag_name ? '（当前）' : ''))])));
-                message.textContent = (!current ? '当前固件未记录发布标签，无法自动比较。' :
+                    [text(v.tag_name + (i === 0 ? (cachedLatest ? '（缓存）' : '（最新）') : '') + (current === repo && installed.tag === v.tag_name ? '（当前）' : ''))])));
+                message.textContent = (cachedLatest ? '实时查询失败，无法确认最新版本。' : !current ? '当前固件未记录发布标签，无法自动比较。' :
                     current !== repo ? '当前固件与更新源来自不同仓库。' :
                     installed.tag === latest.tag_name ? '当前固件已是最新正式版。' :
                     '最新正式版与当前版本不同，请核对发布日期和分区布局。') + warning;
                 selector.value = resume ? String(versions.findIndex(v => v.tag_name === resume.tag)) : '0';
                 if (resume) message.textContent = '已选中调整前的版本 ' + resume.tag + '。请重新下载并校验，之后仍需确认刷写。';
+                message.textContent += '　来源：' + [...sources].join('、');
+                if (cfg.configured && !sources.has('路由器（Token）') && writable)
+                    message.textContent += '。带 Token 查询未成功，请检查网络、令牌有效期与限额。';
                 showVersion();
-            } catch (e) { message.textContent = '查询失败，请检查浏览器网络或直接打开发布页。' + e.message; }
+            } catch (e) {
+                message.textContent = '查询失败。' + e.message + ' 可直接访问发布页或使用下方直链，请手动核对版本与 SHA-256。';
+                const path = resume ? '/download/' + encodeURIComponent(resume.tag) + '/' : '/latest/download/';
+                const direct = releases(repo) + path + encodeURIComponent(asset);
+                dom.content(panel, [link(direct, resume ? '原版本镜像 ' + resume.tag : '最新镜像'), '　',
+                    link(direct + '.sha256', '校验文件'), ...(resume ? [E('p', {}, [text('原 SHA-256：' + resume.digest)])] : [])]);
+            }
         }, 'cbi-button-action');
         check.disabled = !repo || !asset;
         showTask();
@@ -196,10 +265,11 @@ return view.extend({
         return E('div', { class: 'cbi-map' }, [
             E('h2', {}, 'GitHub 固件更新'),
             E('p', { class: 'cbi-map-descr' }, ['查询正式发行版，核对镜像后由你确认升级。升级前请备份配置和数据。 ',
-                link(docs + '/tree/main/luci-app-github-sysupgrade#readme', '使用说明'), ' · ', link(docs, 'GitHub 仓库')]),
+                '(来自 CCC) ', link(docs + '/tree/main/luci-app-github-sysupgrade#readme', '使用说明'), ' · ', link(docs, 'GitHub 仓库')]),
             E('div', { class: 'cbi-section' }, [
                 E('h3', {}, '当前固件'),
                 row('系统版本', [text([info.release.distribution, info.release.version, info.release.revision, info.release.target].join(' '))]),
+                ...(built ? [row('固件构建时间', [text(built)])] : []),
                 row('当前 Release', current ? [link(page(current, installed.tag), installed.tag)] : '未记录发布标签'),
                 row('更新来源', repo ? [link(releases(repo), repo), '　', link(releases(repo) + '/latest', '最新发布页')] : '请先配置更新源')
             ]),

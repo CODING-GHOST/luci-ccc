@@ -17,6 +17,10 @@ on:
         description: StrongSwan 管理
         type: boolean
         default: true
+      btop:
+        description: 实时监控
+        type: boolean
+        default: true
 permissions:
   contents: read
 jobs:
@@ -35,6 +39,7 @@ jobs:
           PARTITION: ${{ inputs.partition }}
           UPGRADE: ${{ inputs.upgrade }}
           STRONGSWAN: ${{ inputs.strongswan }}
+          BTOP: ${{ inputs.btop }}
         run: |
           packages=$(bash .github/select-plugins.sh)
           echo "packages=$packages" >> "$GITHUB_OUTPUT"
@@ -47,6 +52,8 @@ jobs:
           node tests/strongswan-manager.cjs
           node tests/github-sysupgrade.cjs
           node tests/partition-resume.cjs
+          node tests/btop.cjs
+          node tests/plugin-headers.cjs
       - name: 缓存 SDK feeds
         if: steps.plugins.outputs.packages != ''
         uses: actions/cache@v5

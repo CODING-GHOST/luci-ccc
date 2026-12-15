@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-plugins=(luci-app-partition-manager luci-app-github-sysupgrade luci-app-strongswan-manager)
+all=$(bash build-apk.sh --list)
+mapfile -t plugins <<< "$all"
 selected=()
 if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
-    [[ $PARTITION == true ]] && selected+=("${plugins[0]}")
-    [[ $UPGRADE == true ]] && selected+=("${plugins[1]}")
-    [[ $STRONGSWAN == true ]] && selected+=("${plugins[2]}")
+    [[ $PARTITION == true ]] && selected+=(luci-app-partition-manager)
+    [[ $UPGRADE == true ]] && selected+=(luci-app-github-sysupgrade)
+    [[ $STRONGSWAN == true ]] && selected+=(luci-app-strongswan-manager)
+    [[ ${BTOP:-false} == true ]] && selected+=(luci-app-btop)
     if (( ${#selected[@]} == 0 )); then
         echo '请至少勾选一个插件。' >&2
         exit 1
@@ -26,7 +28,7 @@ else
     while IFS= read -r -d '' path; do
         case "$path" in
             *.md|docs/*|Doc/*|tests/*) continue ;;
-            luci-app-partition-manager/*|luci-app-github-sysupgrade/*|luci-app-strongswan-manager/*)
+            luci-app-*/*)
                 affected[${path%%/*}]=1 ;;
             *)
                 selected=("${plugins[@]}")

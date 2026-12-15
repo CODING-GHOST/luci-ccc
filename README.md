@@ -4,9 +4,16 @@
 
 | 插件 | 用途 | 当前验证范围 |
 | --- | --- | --- |
+| [luci-app-btop](luci-app-btop/) | 实时查看 CPU、内存、网络、磁盘和进程，按权限请求结束进程 | Linux procfs，结束进程需要 pidfd |
 | [luci-app-partition-manager](luci-app-partition-manager/) | 调整 ext4 数据分区的起点和容量，为固件扩容预留空间 | ImmortalWrt 25.12.2，x86-64，GPT |
 | [luci-app-github-sysupgrade](luci-app-github-sysupgrade/) | 查询 GitHub 固件、查看发行说明、下载和校验镜像 | ImmortalWrt 25.12.2，在线升级需配套分区保护 |
 | [luci-app-strongswan-manager](luci-app-strongswan-manager/) | 管理原生 IPsec 服务、虚拟 IP 地址池和账号，查看连接详情与设备备注 | strongSwan starter + stroke，ImmortalWrt 25.12.2 |
+
+## 插件共享 GitHub Token
+
+在「系统 → [检查更新] → 更新设置」单独保存、替换或清除 Token。建议使用 HTTPS 和仅允许读取公开仓库的专用令牌。所有能以 root 运行的程序均可读取此文件，清除会影响共用它的插件。
+
+后续插件的 root 后端可按同一约定读取 `/etc/luci-ccc/github.token`。目录权限为 0700，文件为 0600，均属 root。内容为单行 ASCII 明文，末尾有换行。参考 [read_token()](luci-app-github-sysupgrade/root/usr/libexec/rpcd/github.sysupgrade) 检查所有者、文件类型和权限，拒绝符号链接。没有可用凭据时走匿名访问。只向固定的 `https://api.github.com` 发送认证头，禁止携带凭据跳转，禁止把令牌放进命令行、日志、前端返回值或第三方代理。插件卸载时需移除凭据的用户请先手动清除。
 
 ## 获取与构建
 
@@ -26,11 +33,15 @@ bash build-apk.sh output luci-app-partition-manager luci-app-github-sysupgrade
 
 ## 开发与测试
 
+新增或修改插件时，请统一页面标题、说明、署名和帮助链接。本地工作区的详细规范位于仓库上一级目录的 `Luci-CCC.md`。
+
 在 Linux 上安装 Python 3、Node.js 与 e2fsprogs，从仓库根目录运行下列命令。测试仅创建临时文件和合成磁盘镜像。
 
 ```sh
 python3 -m unittest discover -s tests -v
 node tests/github-sysupgrade.cjs
+node tests/btop.cjs
+node tests/plugin-headers.cjs
 node --check luci-app-partition-manager/htdocs/luci-static/resources/view/partition-manager.js
 ```
 

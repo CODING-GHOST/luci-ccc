@@ -1,0 +1,155 @@
+#!/usr/bin/python3 -I
+"""One Linux snapshot per request. Keep history and deltas in the browser."""
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+PROC = Path('/proc')
+SYS = Path('/sys')
+METHODS = {'snapshot': {}, 'terminate': {'pid': 0, 'start': 'str', 'name': 'str'}}
+PROTECTED = {'init', 'procd', 'ubusd', 'rpcd', 'uhttpd', 'nginx', 'netifd', 'dropbear',
+             'sshd', 'sshd-session', 'logd', 'watchdog', 'dnsmasq', 'odhcpd'}
+CAN_SIGNAL = hasattr(os, 'pidfd_open') and hasattr(signal, 'pidfd_send_signal')
+PAGE = os.sysconf('SC_PAGE_SIZE')
+
+
+def read(path):
+    try:
+        return path.read_text(errors='replace').strip()
+    except OSError:
+        return ''
+
+
+def process(pid):
+    # comm can contain spaces and parentheses. Fields after the last ')' start at state.
+    line = read(PROC / str(pid) / 'stat')
+    if not line:
+        return None
+    head, _, tail = line.rpartition(')')
+    name = head.partition('(')[2]
+    fields = tail.split()
+    if len(fields) < 22:
+        return None
+    parent, flags = int(fields[1]), int(fields[6])
+    allowed = (CAN_SIGNAL and pid > 1 and pid not in (os.getpid(), os.getppid())
+               and parent != 2 and not flags & 0x200000 and name not in PROTECTED
+               and fields[0] not in ('Z', 'X'))
+    return dict(pid=pid, ppid=parent, name=name, state=fields[0], start=fields[19],
+                ticks=int(fields[11]) + int(fields[12]), rss=max(0, int(fields[21])) * PAGE,
+                allowed=allowed)
+
+
+def terminate(pid, start, name, **unused):
+    if not CAN_SIGNAL or type(pid) is not int or not 1 < pid <= 4194304:
+        return {'error': '当前系统或进程不支持结束操作'}
+    # Pin the task before checking its identity so a reused PID cannot receive the signal.
+    fd = os.pidfd_open(pid)
+    try:
+        task = process(pid)
+        if not task or not task['allowed'] or (task['start'], task['name']) != (start, name):
+            return {'error': '进程已变化或受保护，请刷新列表'}
+        signal.pidfd_send_signal(fd, signal.SIGTERM)
+        return {'ok': True}
+    finally:
+        os.close(fd)
+
+
+def temperature():
+    for chip in (SYS/'class/hwmon').glob('hwmon*'):
+        if read(chip/'name') in ('coretemp', 'k10temp', 'cpu_thermal', 'zenpower'):
+            for sensor in sorted(chip.glob('temp*_input')):
+                value = read(sensor)
+                if value.isdigit() and 0 < int(value) < 150000:
+                    return round(int(value) / 1000, 1)
+    return None
+
+
+def wan_device(interfaces):
+    try:
+        status = json.loads(subprocess.check_output(
+            ['ubus', 'call', 'network.interface.wan', 'status'], timeout=1, stderr=subprocess.DEVNULL))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        status = {}
+    for name in (status.get('l3_device'), 'pppoe-wan', status.get('device'), 'wan'):
+        if name in interfaces:
+            return name
+    return ''
+
+
+def disk_space(disks):
+    # Resolve /dev/root and partitions by major:minor. Count bind mounts only once.
+    result = {name: {'size': int(read(SYS/'block'/name/'size') or 0) * 512, 'volumes': []}
+              for name in disks}
+    seen = set()
+    for line in read(PROC/'self/mountinfo').splitlines():
+        fields = line.split()
+        if len(fields) < 6 or fields[2] in seen or fields[2].startswith('0:'):
+            continue
+        device = (SYS/'dev/block'/fields[2]).resolve()
+        name = device.name if device.name in result else device.parent.name
+        if name not in result:
+            continue
+        mount = fields[4].replace(r'\040', ' ').replace(r'\011', '\t').replace(r'\134', '\\')
+        try:
+            usage = shutil.disk_usage(mount)
+        except OSError:
+            continue
+        seen.add(fields[2])
+        result[name]['volumes'].append(dict(name=device.name, root=mount == '/',
+                                            used=usage.used, total=usage.total))
+    return result
+
+
+def snapshot():
+    cpus, net, disks, memory = {}, {}, {}, {}
+    for line in read(PROC/'stat').splitlines():
+        if line.startswith('cpu'):
+            key, *values = line.split()
+            ticks = list(map(int, values[:8]))
+            cpus[key] = [sum(ticks), sum(ticks[3:5])]
+    for line in read(PROC/'meminfo').splitlines():
+        key, value, *_ = line.split()
+        if key[:-1] in ('MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree', 'Cached'):
+            memory[key[:-1]] = int(value) * 1024
+    for line in read(PROC/'net/dev').splitlines()[2:]:
+        name, _, values = line.rpartition(':')
+        values = values.split()
+        if len(values) >= 16 and name.strip() != 'lo':
+            net[name.strip()] = [int(values[0]), int(values[8])]
+    for line in read(PROC/'diskstats').splitlines():
+        values = line.split()
+        name = values[2]
+        if not name.startswith(('ram', 'loop', 'zram')) and (SYS/'block'/name).exists():
+            disks[name] = [int(values[5]) * 512, int(values[9]) * 512]
+    tasks = []
+    for entry in PROC.iterdir():
+        if entry.name.isdigit() and int(entry.name) != os.getpid():
+            task = process(int(entry.name))
+            if task:
+                tasks.append(task)
+    space = shutil.disk_usage('/')
+    return dict(time=time.monotonic(), hz=os.sysconf('SC_CLK_TCK'), cpu=cpus, net=net, disk=disks,
+                wan=wan_device(net), space=disk_space(disks),
+                memory=memory, root=[space.used, space.total], temperature=temperature(),
+                load=read(PROC/'loadavg').split()[:3], uptime=int(float(read(PROC/'uptime').split()[0])),
+                processes=tasks[:2048], count=len(tasks))
+
+
+if __name__ == '__main__':
+    try:
+        if sys.argv[1:] == ['list']:
+            result = METHODS
+        elif sys.argv[1:] == ['call', 'snapshot']:
+            result = snapshot()
+        elif sys.argv[1:] == ['call', 'terminate']:
+            result = terminate(**json.loads(sys.stdin.readline()))
+        else:
+            result = {'error': '未知操作'}
+    except (OSError, TypeError, ValueError, IndexError):
+        result = {'error': '采样或操作失败，请检查系统支持、权限及进程状态'}
+    print(json.dumps(result, ensure_ascii=False))

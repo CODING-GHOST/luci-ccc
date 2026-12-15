@@ -1,6 +1,6 @@
 # StrongSwan 管理
 
-适用于使用 strongSwan starter、charon 和 stroke 的 OpenWrt / ImmortalWrt 路由器。安装后在 **VPN → StrongSwan 管理** 打开。页面不依赖 `ipsec-vpnd` 的 UCI 配置。仅支持 swanctl/VICI 的系统无法使用本插件管理账号。
+适用于使用 strongSwan starter、charon 和 stroke 的 OpenWrt / ImmortalWrt 路由器。安装后在 **VPN → [StrongSwan 管理]** 打开。页面不依赖 `ipsec-vpnd` 的 UCI 配置。仅支持 swanctl/VICI 的系统无法使用本插件管理账号。
 
 ## 安装
 

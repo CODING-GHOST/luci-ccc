@@ -238,9 +238,11 @@ return view.extend({
         return E('div', { class: 'cbi-map' }, [
             E('h2', {}, 'StrongSwan 管理'),
             E('div', { class: 'cbi-map-descr' }, [
-                txt('原生 ipsec 服务 · 每 10 秒刷新 · '),
-                E('a', { href: 'https://github.com/CODING-GHOST/luci-ccc/tree/main/luci-app-strongswan-manager',
-                    target: '_blank', rel: 'noopener noreferrer' }, '使用说明 ↗')
+                txt('原生 ipsec 服务 · 每 10 秒刷新 · (来自 CCC) '),
+                E('a', { href: 'https://github.com/CODING-GHOST/luci-ccc/tree/main/luci-app-strongswan-manager#readme',
+                    target: '_blank', rel: 'noopener noreferrer' }, '使用说明 ↗'),
+                ' · ', E('a', { href: 'https://github.com/CODING-GHOST/luci-ccc',
+                    target: '_blank', rel: 'noopener noreferrer' }, 'GitHub 仓库 ↗')
             ]),
             button('立即刷新', refresh), content,
             E('p', { class: 'cbi-section-descr' }, '账号变更立即写入 /etc/ipsec.secrets 并重载认证信息。请使用 HTTPS 管理，避免同时启用 IPsec VPN 服务器插件。')

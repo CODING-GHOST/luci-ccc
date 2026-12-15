@@ -7,12 +7,27 @@ const E = (tag, attrs = {}, children = []) => ({
 const nodes = el => typeof el === 'object' && el ? [el, ...el.children.flatMap(nodes)] : [];
 const version = tag_name => ({ tag_name, body: '## Changes\n| A | B |\n|---|---|\n| v | <img onerror=x> |',
     assets: [{name:'a.img',size:12},{name:'a.img.sha256'}], published_at:'2026-01-01' });
+let rpcCall = () => {}, offline = false, requests = 0;
 const view = new Function('view','rpc','ui','dom','L','document','fetch','E', src)(
-    {extend: x => x}, {declare: () => () => {}}, {createHandlerFn: (_,fn) => fn},
+    {extend: x => x}, {declare: spec => (...args) => rpcCall(spec.method, ...args)},
+    {createHandlerFn: (_,fn) => fn, addNotification() {}},
     {content(el, children) { el.children = children; }}, {hasViewPermission: () => true},
-    {createTextNode: String}, async url => ({ok:true,json:async () => url.endsWith('/latest') ?
-        version('v2') : [version('v2'), version('v1'), {...version('rc'),prerelease:true}]}), E);
+    {createTextNode: String}, async (url, opts) => {
+        requests++;
+        assert.equal(opts.credentials, 'omit');
+        assert.equal(opts.headers, undefined);
+        if (offline) throw new Error('offline');
+        return {ok:true,json:async () => url.endsWith('/latest') ?
+            version('v2') : [version('v2'), version('v1'), {...version('rc'),prerelease:true}]};
+    }, E);
 (async () => {
+    for (const [installed, expected] of [
+        [{repository:'CODING-GHOST/ImmortalWrt-x86-ImageBuilder',tag:'2026.12.13-1612-49132481735'}, '2026-12-14 00:12 UTC+8（根据构建标签）'],
+        [{built_at:'2026-12-15 12:30:00 UTC+8'}, '2026-12-15 12:30:00 UTC+8']
+    ]) {
+        const current = view.render([{release:{}},{installed,job:{phase:'idle'}}]);
+        assert.ok(nodes(current).some(n=>n.children.includes(expected)));
+    }
     for (const state of [true,false]) {
         const tree = view.render([{release:{}},{repository:'a/b',asset:'a.img',job:{phase:'idle'},
             protected:state, installed:state ? {repository:'a/b',tag:'v1'} : {}}]);
@@ -25,4 +40,25 @@ const view = new Function('view','rpc','ui','dom','L','document','fetch','E', sr
         select.change();
         assert.ok(nodes(tree).some(n => n.href === 'https://github.com/a/b/releases/tag/v1'));
     }
+    const tree = view.render([{release:{}},{repository:'a/b',asset:'a.img',job:{phase:'idle'}}]);
+    const click = label => nodes(tree).find(n => n.children.includes(label)).click();
+    const input = nodes(tree).find(n => n.type === 'password');
+    input.value = 'A'.repeat(40);
+    let saved;
+    rpcCall = (...args) => { saved = args; return {ok:true, configured:true}; };
+    await click('保存 Token');
+    assert.deepEqual(saved, ['credential', 'A'.repeat(40), false]);
+    assert.equal(input.value, '');
+    requests = 0;
+    rpcCall = (_,repo,asset,kind) => ({source:'token', data:kind==='latest' ? version('v3') : []});
+    await click('检查更新');
+    assert.equal(requests, 0);
+    assert.ok(nodes(tree).some(n=>n.children.includes('v3（最新）')));
+    offline = true;
+    rpcCall = (_,repo,asset,kind) => ({source:'cache',timestamp:123, data:kind==='latest' ? version('v3') : []});
+    await click('检查更新');
+    assert.ok(nodes(tree).some(n=>n.children.includes('v3（缓存）')));
+    rpcCall = () => ({error:'unavailable'});
+    await click('检查更新');
+    assert.ok(nodes(tree).some(n=>n.href === 'https://github.com/a/b/releases/latest/download/a.img.sha256'));
 })().catch(err => { console.error(err); process.exitCode = 1; });

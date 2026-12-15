@@ -2,6 +2,6 @@
   "luci-app-github-sysupgrade": {
     "description": "Check public firmware releases and stage verified images for LuCI",
     "read": { "ubus": { "github.sysupgrade": [ "status" ] } },
-    "write": { "ubus": { "github.sysupgrade": [ "configure", "download", "discard", "prepare" ] } }
+    "write": { "ubus": { "github.sysupgrade": [ "configure", "credential", "releases", "download", "discard", "prepare" ] } }
   }
 }

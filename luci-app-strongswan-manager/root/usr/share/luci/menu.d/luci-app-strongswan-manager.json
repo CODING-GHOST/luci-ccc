@@ -1,6 +1,6 @@
 {
   "admin/vpn/strongswan-manager": {
-    "title": "StrongSwan 管理",
+    "title": "[StrongSwan 管理]",
     "order": 31,
     "action": { "type": "view", "path": "strongswan-manager" },
     "depends": { "acl": [ "luci-app-strongswan-manager" ] }
