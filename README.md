@@ -19,7 +19,9 @@
 
 在 [LuCI plugins](https://github.com/CODING-GHOST/luci-ccc/actions/workflows/ci.yml) 点击 **Run workflow**，勾选一个或多个插件，默认全选。编译完成后在 **Artifacts → luci-ccc-x86-64** 下载本次选择的 APK。
 
-推送到 `main` 或提交 PR 时，工作流按变更目录选择插件。修改公共构建脚本或工作流会编译全部插件。只修改 Markdown、文档目录或测试时仅运行测试。所有构建均运行完整测试，并按固定的 SDK 和构建脚本缓存 feeds 与下载依赖。
+推送到 `main` 后，工作流按变更目录编译插件，未改动的包从推送前的提交对应的 Release 复用。复用前核对完整提交号、SDK 镜像和 SHA-256，缺包或校验失败时补编。公共构建脚本或工作流改动会触发全部编译。文档或测试改动也会生成对应提交的完整发布包，上一版可用时无需编译。
+
+测试和打包通过后，`main` 的推送及手动全选构建会自动创建 [Release](https://github.com/CODING-GHOST/luci-ccc/releases)，标签为 `apk-<40 位提交号>`，附件包含每个插件的 APK 和 `SHA256SUMS`。同一提交已发布时保留原附件。手动部分勾选、非 main 分支和 PR 仅提供本次选中的 Artifact，不发布残缺的 Release。下载后在同一目录执行 `sha256sum -c SHA256SUMS` 校验。
 
 本地构建需要 Linux x86-64、Docker、Bash 和网络。省略插件名时编译全部，也可以在输出目录后指定一个或多个插件名。
 

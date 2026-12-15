@@ -26,6 +26,8 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
+    outputs:
+      publish: ${{ steps.plugins.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,8 +44,31 @@ jobs:
           BTOP: ${{ inputs.btop }}
         run: |
           packages=$(bash .github/select-plugins.sh)
+          all=$(bash build-apk.sh --list)
+          mkdir -p output
+          if [[ $GITHUB_REF == refs/heads/main && $GITHUB_EVENT_NAME == push ]]; then
+            unchanged=()
+            while read -r plugin; do
+              if [[ " $packages " != *" $plugin "* ]]; then unchanged+=("$plugin"); fi
+            done <<< "$all"
+            if (( ${#unchanged[@]} )); then
+              missing=$(python3 release_apks.py reuse output "$BASE_SHA" "${unchanged[@]}")
+              if [[ -n $missing ]]; then packages="${packages:+$packages }$missing"; fi
+            fi
+          fi
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            targets=$(paste -sd ' ' <<< "$all")
+          else
+            targets=$packages
+          fi
+          if [[ $GITHUB_REF == refs/heads/main && $GITHUB_EVENT_NAME != pull_request ]] &&
+             diff -q <(sort <<< "$all") <(tr ' ' '\n' <<< "$targets" | sort); then
+            echo 'publish=true' >> "$GITHUB_OUTPUT"
+          fi
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
           echo "packages=$packages" >> "$GITHUB_OUTPUT"
           echo "本次编译：${packages:-跳过 APK 打包}" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "本次交付：${targets:-仅测试}" >> "$GITHUB_STEP_SUMMARY"
       - name: 运行插件测试
         run: |
           python3 -B -m unittest discover -s tests -v
@@ -78,9 +103,47 @@ jobs:
         run: |
           read -ra packages <<< "$PACKAGES"
           bash build-apk.sh output "${packages[@]}"
+      - name: Verify APK set and generate SHA256SUMS
+        if: steps.plugins.outputs.targets != ''
+        env:
+          TARGETS: ${{ steps.plugins.outputs.targets }}
+        run: |
+          read -ra targets <<< "$TARGETS"
+          python3 release_apks.py seal output "$GITHUB_SHA" "${targets[@]}"
+          (cd output && sha256sum -c --strict SHA256SUMS)
       - uses: actions/upload-artifact@v4
-        if: steps.plugins.outputs.packages != ''
+        if: steps.plugins.outputs.targets != ''
         with:
           name: luci-ccc-x86-64
-          path: output/*.apk
+          path: |
+            output/*.apk
+            output/SHA256SUMS
           if-no-files-found: error
+  release:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.test.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: release-${{ github.sha }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: luci-ccc-x86-64
+          path: output
+      - name: 发布当前提交的完整 APK 和校验清单
+        working-directory: output
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum --strict -c SHA256SUMS
+          tag="apk-$GITHUB_SHA"
+          if gh release view "$tag" --json isDraft --jq '.isDraft' | grep -qx false; then
+            echo "已发布 $tag，保留原始附件"
+            exit 0
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" \
+            --title "ImmortalWrt 25.12.2 x86-64 · ${GITHUB_SHA:0:7}" \
+            --notes "luci-ccc · $GITHUB_SHA · APK 与 SHA256SUMS" \
+            SHA256SUMS luci-app-*.apk
