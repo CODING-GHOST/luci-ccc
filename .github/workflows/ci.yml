@@ -21,6 +21,10 @@ on:
         description: 实时监控
         type: boolean
         default: true
+      speedtest:
+        description: 网络测速
+        type: boolean
+        default: true
 permissions:
   contents: read
 jobs:
@@ -42,6 +46,7 @@ jobs:
           UPGRADE: ${{ inputs.upgrade }}
           STRONGSWAN: ${{ inputs.strongswan }}
           BTOP: ${{ inputs.btop }}
+          SPEEDTEST: ${{ inputs.speedtest }}
         run: |
           packages=$(bash .github/select-plugins.sh)
           all=$(bash build-apk.sh --list)
@@ -78,6 +83,8 @@ jobs:
           node tests/github-sysupgrade.cjs
           node tests/partition-resume.cjs
           node tests/btop.cjs
+          node --check luci-app-speedtest/htdocs/luci-static/resources/view/speedtest.js
+          node tests/speedtest.cjs
           node tests/plugin-headers.cjs
       - name: 缓存 SDK feeds
         if: steps.plugins.outputs.packages != ''

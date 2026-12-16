@@ -1,0 +1,392 @@
+#!/usr/bin/python3 -I
+"""One bounded, cancellable speed test at a time. All mutable data lives in tmpfs."""
+import ipaddress
+import json
+import math
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import time
+from urllib.parse import urlsplit
+
+ROOT = Path('/tmp/ccc-speedtest')
+CONFIG = Path('/etc/ccc-speedtest.json')
+OPTIONS = dict(mode='str', server='str', device='str', family='str', threads=0,
+               proxy='str', port=0, host='str', discover=False)
+METHODS = dict(status={}, start=OPTIONS, stop={'id': 'str'}, clear={},
+               finish={'ticket': 'str', 'result': 'str'})
+LIMIT = 50
+TIMEOUT = 120
+
+
+class TestError(Exception):
+    pass
+
+
+def require(ok, message):
+    if not ok:
+        raise TestError(message)
+
+
+def read(name, default):
+    try:
+        return json.loads((ROOT/name).read_text(encoding='utf8'))
+    except (OSError, ValueError):
+        return default
+
+
+def save(name, data):
+    tmp = ROOT/(name + '.new')
+    tmp.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False), encoding='utf8')
+    tmp.replace(ROOT/name)
+
+
+def custom_servers():
+    """Only local administrators can define arbitrary remote test endpoints."""
+    if not CONFIG.exists():
+        return {}
+    data = json.loads(CONFIG.read_text(encoding='utf8'))
+    require(isinstance(data, dict) and len(data) <= 32, '自建节点配置应为 JSON 对象，最多 32 个')
+    for key, url in data.items():
+        require(re.fullmatch(r'[\w.-]{1,40}', key) and isinstance(url, str), '节点名称或地址无效')
+        u = urlsplit(url)
+        require(u.scheme == 'https' and u.hostname and not (u.username or u.password or u.query or u.fragment),
+                '自建 LibreSpeed 节点须使用 HTTPS 后端地址')
+    return data
+
+
+def interfaces():
+    return sorted(p.name for p in Path('/sys/class/net').iterdir() if p.name != 'lo')
+
+
+def validate(args, devices, custom):
+    a = {k: args[k] for k in OPTIONS}
+    for key, default in OPTIONS.items():
+        require(type(a[key]) is type(default), '测速参数类型错误')
+    mode, server = a['mode'], a['server']
+    require(mode in ('cn', 'global', 'proxy', 'lan'), '未知测速模式')
+    require(a['family'] in ('auto', '4', '6') and a['threads'] in (1, 2, 4, 8), '协议或连接数无效')
+    require(not a['device'] or a['device'] in devices, '网络接口已离线')
+    if mode == 'lan':
+        require(not a['discover'] and server in ('browser', 'iperf'), '局域网测速模式无效')
+        if server == 'iperf':
+            host = ipaddress.ip_address(a['host'])
+            networks = ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7')
+            require('%' not in a['host'] and any(host in ipaddress.ip_network(n) for n in networks),
+                    '请填写局域网私有 IP 地址')
+            require(a['family'] in ('auto', str(host.version)) and 1024 <= a['port'] <= 65535,
+                    '请核对 iPerf3 地址族和端口')
+    else:
+        require(not server or re.fullmatch('[0-9]{1,8}', server) or
+                (mode != 'cn' and server.startswith('@') and server[1:] in custom), '节点编号无效')
+        if mode == 'proxy':
+            require(a['proxy'] in ('socks5', 'http') and 1024 <= a['port'] <= 65535,
+                    '请填写本机 HTTP 或 SOCKS5 代理端口')
+            require(not a['device'] and a['family'] == 'auto', '代理出口及地址族由代理服务决定')
+    return a
+
+
+def number(value, limit=1e15):
+    require(type(value) in (float, int) and math.isfinite(value) and 0 <= value <= limit, '无效测速结果')
+    return round(value, 3)
+
+
+def result(node, down, up, ping=None, jitter=None, loss=None, loaded=None, traffic=None):
+    require(number(down) > 0 and number(up) > 0, '未测得有效的上下行速度，请更换节点')
+    fields = dict(ping=ping, jitter=jitter, loss=loss, loaded=loaded, traffic=traffic)
+    return dict(node=str(node)[:100], down=number(down), up=number(up),
+                **{k: number(v) for k, v in fields.items() if v is not None})
+
+
+def parse_go(data):
+    s = data['servers'][0]
+    p = s.get('packet_loss') or {}
+    loss = None
+    if p.get('sent', 0) > 0:
+        loss = max(0, min(100, 100*(1-(p['sent']-p['dup'])/(p['max']+1))))
+    # speedtest-go exports bytes/s and Go durations in ns, not bits/s or ms.
+    return result(f"{s['name']} · {s['sponsor']} #{s['id']}", s['dl_speed']/125000,
+                  s['ul_speed']/125000, s['latency']/1e6, s['jitter']/1e6, loss)
+
+
+def parse_libre(data):
+    s = data[0]
+    return result(s['server']['name'], s['download'], s['upload'], s['ping'], s['jitter'],
+                  traffic=s['bytes_received'] + s['bytes_sent'])
+
+
+def parse_iperf(host, down, up):
+    rx, tx = down['end']['sum_received'], up['end']['sum_received']
+    rtts = [s['sender']['mean_rtt']/1000 for s in up['end']['streams'] if s['sender'].get('mean_rtt')]
+    return result(host, rx['bits_per_second']/1e6, tx['bits_per_second']/1e6,
+                  loaded=sum(rtts)/len(rtts) if rtts else None, traffic=rx['bytes']+tx['bytes'])
+
+
+def servers(raw, cn):
+    choices = []
+    for line in raw.splitlines():
+        if cn:
+            m = re.search(r'\[\s*(\d+)\]\s+[\d.]+km\s+(\d+)ms\s+(.+?)\s+\((?:China|CN|中国)\) by (.+)', line, re.I)
+            if m:
+                choices.append(dict(id=m[1], name=f'{m[3]} · {m[4].strip()}'[:80], ping=int(m[2])))
+        else:
+            m = re.match(r'^\s*(\d+): (.+?) \(https?://', line)
+            if m:
+                choices.append(dict(id=m[1], name=m[2][:80]))
+    if cn:
+        choices.sort(key=lambda item: item['ping'])
+    require(choices, '没有可用的中国大陆节点，请检查分流或手动填写节点 ID' if cn else '获取节点失败，请检查网络或代理')
+    return choices[:100]
+
+
+def source_address(device, family):
+    if not device and family == 'auto':
+        return None
+    if not device:
+        target = '1.1.1.1' if family == '4' else '2606:4700:4700::1111'
+        data = subprocess.check_output(['ip', '-j', 'route', 'get', target], timeout=3)
+        return json.loads(data)[0]['prefsrc']
+    data = subprocess.check_output(['ip', '-j', 'addr', 'show', 'dev', device], timeout=3)
+    for item in json.loads(data)[0]['addr_info']:
+        address = ipaddress.ip_address(item['local'])
+        if item['scope'] == 'global' and family in ('auto', str(address.version)):
+            return str(address)
+    raise TestError('接口上没有对应协议的可用地址')
+
+
+def measure(a, run):
+    mode, server, threads = a['mode'], a['server'], str(a['threads'])
+    family, dev = a['family'], a['device']
+    if mode == 'cn':
+        cmd = ['speedtest-go', '--json', '--thread', threads]
+        ip = source_address(dev, family)
+        if ip:
+            cmd += ['--source', ip]
+        if a['discover'] or not server:
+            available = servers(run(cmd + ['--list'], '选择国内节点'), True)
+            if a['discover']:
+                return available
+            server = available[0]['id']
+        return parse_go(json.loads(run(cmd + ['--server', server], '国内测速 · #' + server)))
+    if mode == 'lan':
+        cmd = ['iperf3', '-J', '-c', a['host'], '-p', str(a['port']), '-t', '6', '-P', threads]
+        if dev:
+            cmd += ['--bind-dev', dev]
+        down = json.loads(run(cmd + ['-R'], 'iPerf3 下载'))
+        up = json.loads(run(cmd, 'iPerf3 上传'))
+        return parse_iperf(a['host'], down, up)
+
+    cmd = ['librespeed-cli', '--secure', '--no-icmp', '--timeout', '10']
+    proxy = None
+    if mode == 'proxy':
+        proxy = f"{a['proxy']}://127.0.0.1:{a['port']}"
+    if family != 'auto':
+        cmd += ['-' + family]
+    if dev:
+        cmd += ['--interface', dev]
+    if a['discover']:
+        return servers(run(cmd + ['--list'], '读取 LibreSpeed 节点', proxy), False)
+    if server.startswith('@'):
+        name = server[1:]
+        endpoint = dict(id=1, name=name, server=custom_servers()[name].rstrip('/'),
+                        dlURL='garbage.php', ulURL='empty.php', pingURL='empty.php', getIpURL='getIP.php')
+        save('server.json', [endpoint])
+        cmd += ['--local-json', str(ROOT/'server.json'), '--server', '1']
+    elif server:
+        cmd += ['--server', server]
+    cmd += ['--json', '--duration', '8', '--concurrent', threads]
+    return parse_libre(json.loads(run(cmd, 'LibreSpeed · ' + (server or '自动选点'), proxy)))
+
+
+def record(job, stats):
+    entry = dict(stats, timestamp=int(time.time()), mode=job['mode'], route=job['route'],
+                 threads=job['threads'], id=job['id'])
+    save('history.json', [entry] + read('history.json', [])[:LIMIT-1])
+    job.update(phase='done', result=entry, message='测速完成')
+
+
+def cpu_counts():
+    fields = list(map(int, Path('/proc/stat').read_text().splitlines()[0].split()[1:9]))
+    return sum(fields), fields[3]+fields[4]
+
+
+def task_io(pid):
+    rows = Path(f'/proc/{pid}/io').read_text().splitlines()
+    fields = dict(row.split(': ') for row in rows)
+    return int(fields['rchar']), int(fields['wchar'])
+
+
+def worker(job, options):
+    """Keep the inherited flock until the child and its final history update have finished."""
+    start = time.monotonic()
+    total = 0
+
+    def run(cmd, stage, proxy=None):
+        nonlocal total
+        env = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': str(ROOT)}
+        if proxy:
+            env.update(HTTP_PROXY=proxy, HTTPS_PROXY=proxy)
+        job.update(message=stage)
+        save('job', job)
+        before = time.monotonic()
+        rx = tx = 0
+        cpu, idle = cpu_counts()
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                stdin=subprocess.DEVNULL, env=env)
+        try:
+            while True:
+                if read('cancel', '') == job['id']:
+                    raise InterruptedError()
+                require(time.monotonic()-start < TIMEOUT, '测速超时，请更换节点或核对出口')
+                try:
+                    raw, _ = proc.communicate(timeout=0.75)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                try:
+                    new_rx, new_tx = task_io(proc.pid)
+                except OSError:
+                    new_rx, new_tx = rx, tx
+                now = time.monotonic()
+                new_cpu, new_idle = cpu_counts()
+                factor = 8 / (now-before) / 1e6
+                job.update(cpu=round(100*(1-(new_idle-idle)/max(1, new_cpu-cpu)), 1),
+                           traffic=total+new_rx+new_tx, elapsed=int(now-start))
+                job['samples'].append([round((new_rx-rx)*factor, 2), round((new_tx-tx)*factor, 2)])
+                rx, tx, before, cpu, idle = new_rx, new_tx, now, new_cpu, new_idle
+                save('job', job)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+        total += rx+tx
+        require(proc.returncode == 0 and raw.strip(), stage+'失败，请检查节点、代理、接口和地址族')
+        return raw.decode(errors='replace')
+
+    try:
+        values = measure(options, run)
+        if read('cancel', '') == job['id']:
+            raise InterruptedError()
+        if options['discover']:
+            job.update(phase='nodes', nodes=values, message=f'已获取 {len(values)} 个可选节点')
+        else:
+            if total and 'traffic' not in values:
+                values.update(traffic=total, estimated=True)
+            record(job, values)
+    except InterruptedError:
+        job.update(phase='stopped', message='已停止测速')
+    except FileNotFoundError:
+        job.update(phase='error', message='找不到测速程序，请检查插件依赖')
+    except TestError as exc:
+        job.update(phase='error', message=str(exc))
+    except Exception:
+        job.update(phase='error', message='测速未返回有效结果，请检查网络、节点及工具版本')
+    job['elapsed'] = round(time.monotonic()-start, 1)
+    save('job', job)
+
+
+def browser_finish(job, args):
+    ticket = read('ticket', {})
+    require(job['phase'] == 'browser' and ticket.get('key') == args['ticket'] and
+            ticket['until'] > time.monotonic(), '局域网任务已停止或过期')
+    data = json.loads(args['result'])
+    stats = result('浏览器 ↔ 路由器', data['down'], data['up'], data['ping'], data['jitter'],
+                   loaded=data.get('loaded'), traffic=data['traffic'])
+    samples = data['samples']
+    require(len(samples) <= 90, '采样过多')
+    job['samples'] = [[number(d), number(u)] for d, u in samples]
+    record(job, stats)
+    (ROOT/'ticket').unlink()
+    save('job', job)
+
+
+def start(a, lock):
+    browser = a['mode'] == 'lan' and a['server'] == 'browser'
+    route = a['device'] or '系统路由'
+    if a['family'] != 'auto':
+        route += ' · IPv' + a['family']
+    if a['mode'] == 'proxy':
+        route = f"{a['proxy'].upper()} · 127.0.0.1:{a['port']}"
+    if browser:
+        route = '当前管理连接'
+    job = dict(phase='browser' if browser else 'running', id=secrets.token_hex(12),
+               route=route, mode=a['mode'], threads=a['threads'], samples=[],
+               message='等待浏览器测速' if browser else '正在启动测速引擎')
+    response = {'ok': True, 'id': job['id']}
+    if browser:
+        response['ticket'] = secrets.token_hex(24)
+        save('ticket', {'key': response['ticket'], 'until': time.monotonic()+60})
+    save('job', job)
+    if not browser:
+        save('options', a)
+        subprocess.Popen([sys.executable, '-I', __file__, 'worker', str(lock.fileno())],
+                         pass_fds=(lock.fileno(),), start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return response
+
+
+def handle(method, args):
+    import fcntl
+    os.umask(0o077)
+    ROOT.mkdir(mode=0o700, exist_ok=True)
+    st = ROOT.lstat()
+    require(ROOT.is_dir() and not ROOT.is_symlink() and st.st_uid == os.geteuid()
+            and not st.st_mode & 0o077, '临时目录权限异常')
+    with (ROOT/'lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            busy = False
+        except BlockingIOError:
+            busy = True
+        job = read('job', {'phase': 'idle'})
+        if (job['phase'] == 'running' and not busy) or (
+                job['phase'] == 'browser' and read('ticket', {}).get('until', 0) <= time.monotonic()):
+            job = dict(phase='error', message='上次任务已中断或超时')
+        if method == 'status':
+            return dict(job=job, history=read('history.json', []), devices=interfaces(),
+                        custom=list(custom_servers()))
+        if method == 'stop' and job['phase'] == 'running' and job['id'] == args['id']:
+            save('cancel', job['id'])
+            return {'ok': True}
+        require(not busy, '已有任务在运行')
+        if method == 'stop':
+            require(job['phase'] == 'browser' and job['id'] == args['id'], '任务已结束')
+            (ROOT/'ticket').unlink(missing_ok=True)
+            save('job', dict(phase='stopped', message='已停止测速'))
+        elif method == 'finish':
+            browser_finish(job, args)
+        else:
+            require(job['phase'] != 'browser', '已有浏览器测速任务')
+            if method == 'start':
+                return start(validate(args, interfaces(), custom_servers()), lock)
+            require(method == 'clear', '无效操作')
+            save('history.json', [])
+            save('job', {'phase': 'idle'})
+        return {'ok': True}
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['list']:
+        print(json.dumps(METHODS))
+    elif sys.argv[1] == 'worker':
+        os.fstat(int(sys.argv[2]))
+        worker(read('job', {}), read('options', {}))
+    else:
+        try:
+            if sys.argv[1] == 'scheduled':
+                # Cron is opt-in, root-only and restricted to preconfigured servers.
+                name = sys.argv[2]
+                require(name in custom_servers(), '缺少自建节点')
+                reply = handle('start', dict(mode='global', server='@'+name, device='', family='auto',
+                                             threads=2, proxy='', port=0, host='', discover=False))
+            else:
+                require(sys.argv[1] == 'call' and sys.argv[2] in METHODS, '未知操作')
+                reply = handle(sys.argv[2], json.loads(sys.stdin.readline()))
+        except TestError as exc:
+            reply = {'error': str(exc)}
+        except Exception:
+            reply = {'error': '请检查测速参数、临时目录权限和自建节点配置'}
+        print(json.dumps(reply, ensure_ascii=False))

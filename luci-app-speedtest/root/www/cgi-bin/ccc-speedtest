@@ -1,0 +1,53 @@
+#!/usr/bin/python3 -I
+"""Short-lived ticket issued by the write-authorized rpcd start method."""
+import hmac
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+TICKET = Path('/tmp/ccc-speedtest/ticket')
+CHUNK = 65536
+SIZE = 8 * 1024 * 1024
+
+
+def serve(env, src, dst):
+    try:
+        length = int(env.get('CONTENT_LENGTH', '0'))
+        if env.get('REQUEST_METHOD') != 'POST' or length not in (49, 49+SIZE):
+            raise ValueError()
+        parent = TICKET.parent.lstat()
+        if os.name == 'posix' and (parent.st_uid != os.geteuid() or parent.st_mode & 0o077 or TICKET.parent.is_symlink()):
+            raise ValueError()
+        ticket = json.loads(TICKET.read_text(encoding='utf8'))
+        header = src.read(49)
+        if (time.monotonic() >= ticket['until'] or len(header) != 49 or
+                not hmac.compare_digest(header[:48], ticket['key'].encode())):
+            raise ValueError()
+        op = header[48:]
+        if op == b'u' and length == 49+SIZE:
+            remaining = SIZE
+            while remaining:
+                data = src.read(min(remaining, CHUNK))
+                if not data:
+                    raise ValueError()
+                remaining -= len(data)
+        elif length != 49 or op not in (b'd', b'p'):
+            raise ValueError()
+    except (KeyError, ValueError, OSError, TypeError):
+        dst.write(b'Status: 403 Forbidden\r\nContent-Length: 0\r\n\r\n')
+        return
+    size = SIZE if op == b'd' else 0
+    dst.write(f'Content-Type: application/octet-stream\r\nCache-Control: no-store, no-transform\r\nContent-Length: {size}\r\n\r\n'.encode())
+    if size:
+        block = os.urandom(CHUNK)
+        for _ in range(size // CHUNK):
+            dst.write(block)
+
+
+if __name__ == '__main__':
+    try:
+        serve(os.environ, sys.stdin.buffer, sys.stdout.buffer)
+    except BrokenPipeError:
+        pass

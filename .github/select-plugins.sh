@@ -9,6 +9,7 @@ if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
     [[ $UPGRADE == true ]] && selected+=(luci-app-github-sysupgrade)
     [[ $STRONGSWAN == true ]] && selected+=(luci-app-strongswan-manager)
     [[ ${BTOP:-false} == true ]] && selected+=(luci-app-btop)
+    [[ ${SPEEDTEST:-false} == true ]] && selected+=(luci-app-speedtest)
     if (( ${#selected[@]} == 0 )); then
         echo '请至少勾选一个插件。' >&2
         exit 1

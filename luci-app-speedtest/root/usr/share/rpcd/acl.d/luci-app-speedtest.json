@@ -1,0 +1,7 @@
+{
+  "luci-app-speedtest": {
+    "description": "View speed tests, run measurements and clear in-memory history",
+    "read": { "ubus": { "ccc.speedtest": [ "status" ] } },
+    "write": { "ubus": { "ccc.speedtest": [ "start", "stop", "finish", "clear" ] } }
+  }
+}

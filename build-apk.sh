@@ -42,6 +42,7 @@ container=$(docker create "${mounts[@]}" -e SDK_DOWNLOADS_HIT="${SDK_DOWNLOADS_H
         luci-app-partition-manager) deps+=(python3-ctypes) ;;
         luci-app-github-sysupgrade) deps+=(luci-mod-system curl) ;;
         luci-app-strongswan-manager) deps+=(strongswan) ;;
+        luci-app-speedtest) deps+=(ca-bundle) ;;
       esac
     done
     if [[ -s /tmp/luci-cache/feeds.tar ]]; then
