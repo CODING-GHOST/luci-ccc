@@ -85,4 +85,22 @@ const sample = t => ({
     button(admin,'结束').click();
     await button(modal,'请求结束').click();
     assert.deepEqual(calls,[[29,'31','task-19']]);
+
+    // Tall screens fit more tasks. Scrolling must not change the page size.
+    let resize;
+    global.window = {innerHeight:2000,scrollY:0,addEventListener:(_,fn)=>resize=fn};
+    global.ResizeObserver = class { observe() {} };
+    const tall = view.render();
+    await poll();
+    const table = nodes(tall).find(n=>n.tag==='table');
+    table.tBodies = [{rows:[{cells:[{},{}]}],getBoundingClientRect:()=>({top:1000-window.scrollY})}];
+    nodes(tall).find(n=>n.children.some(c=>c?.children?.includes('点击列名排序 · 单核满载为 100%'))).offsetHeight=30;
+    const rowCount = () => nodes(tall).find(n=>n.tag==='tbody').children.length;
+    resize();
+    assert.equal(rowCount(),20);
+    window.innerHeight=1200;
+    window.scrollY=800;
+    resize();
+    assert.equal(rowCount(),15);
+    assert.doesNotMatch(src,/overflow:\s*(auto|scroll)/);
 })().catch(err=>{console.error(err);process.exitCode=1;});

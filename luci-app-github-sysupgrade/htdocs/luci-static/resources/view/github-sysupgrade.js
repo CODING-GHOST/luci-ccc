@@ -55,7 +55,7 @@ function notes(body) {
             if (line.trim()) nodes.push(E(/^#+ /.test(line) ? 'h4' : 'p', {}, [text(inline(line.replace(/^#+ /, '')))]));
         }
     }
-    return E('div', { style: 'max-height:26em;overflow:auto;overflow-wrap:anywhere;line-height:1.65' }, nodes);
+    return E('div', { class: 'ccc-release-notes' }, nodes);
 }
 
 async function browserQuery(repo, path) {
@@ -262,7 +262,7 @@ return view.extend({
         showTask();
         if ((resume || cfg.automatic) && repo && asset) setTimeout(() => check.click(), 0);
         const docs = 'https://github.com/CODING-GHOST/luci-ccc';
-        return E('div', { class: 'cbi-map' }, [
+        const map = E('div', { class: 'cbi-map ccc-ota' }, [
             E('h2', {}, 'GitHub 固件更新'),
             E('p', { class: 'cbi-map-descr' }, ['查询正式发行版，核对镜像后由你确认升级。升级前请备份配置和数据。 ',
                 '(来自 CCC) ', link(docs + '/tree/main/luci-app-github-sysupgrade#readme', '使用说明'), ' · ', link(docs, 'GitHub 仓库')]),
@@ -274,6 +274,14 @@ return view.extend({
                 row('更新来源', repo ? [link(releases(repo), repo), '　', link(releases(repo) + '/latest', '最新发布页')] : '请先配置更新源')
             ]),
             settings,
+            E('style', {}, [text(`
+                .ccc-ota { overflow-wrap:anywhere }
+                .ccc-ota select { max-width:100%; min-width:0 }
+                .ccc-ota .ccc-release-notes { min-height:26em; min-height:max(26em,calc(100dvh - var(--notes-top, 100dvh) - 5rem)); line-height:1.65 }
+                .ccc-release-notes pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:none; overflow:visible }
+                .ccc-release-notes .table { width:100%; max-width:100%; min-width:0; overflow:visible }
+                .ccc-release-notes .td { min-width:0; white-space:normal; overflow-wrap:anywhere }
+            `)]),
             E('div', { class: 'cbi-section' }, [
                 E('h3', {}, '可用版本'), E('p', {}, [check, '　', selector]), message,
                 cfg.protected ? E('p', {}, '下载完成后仍需进入系统升级页，检查分区并确认刷写。') :
@@ -281,5 +289,13 @@ return view.extend({
                 task, panel
             ])
         ]);
+        // Recalculate after a version change or when the settings above the notes expand.
+        if (typeof ResizeObserver !== 'undefined') {
+            new ResizeObserver(() => requestAnimationFrame(() => {
+                const body = panel.querySelector('.ccc-release-notes');
+                if (body) body.style.setProperty('--notes-top', Math.round(body.getBoundingClientRect().top + window.scrollY) + 'px');
+            })).observe(map);
+        }
+        return map;
     }
 });

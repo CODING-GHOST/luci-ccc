@@ -84,6 +84,7 @@ function processTree(tasks, query, folded) {
     return rows;
 }
 
+const processRowHeight = 40;
 const css = [
     '.ccc-btop{--mint:#48dfbb;--blue:#74baff;--amber:#f5c675;--muted:#a8bacd;--line:#304159;color:#ebf3ff;background:#101a29;border-radius:12px;padding:16px;font:14px/1.55 system-ui,sans-serif;font-variant-numeric:tabular-nums}',
     '.ccc-btop *{box-sizing:border-box}.ccc-btop .bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px;justify-content:space-between}',
@@ -92,11 +93,11 @@ const css = [
     '.ccc-btop .title{font-size:16px;font-weight:650;color:#ebf3ff}.ccc-btop .muted{font-size:12px;color:var(--muted)}',
     '.ccc-btop .big{font:600 25px/1.5 ui-monospace,monospace}.ccc-btop .mint{color:var(--mint)}.ccc-btop .blue{color:var(--blue)}.ccc-btop .hot{color:var(--amber)}',
     '.ccc-btop svg{width:100%;height:78px;display:block;margin:8px 0;background:repeating-linear-gradient(0deg,#30415975 0 1px,transparent 1px 25%)}',
-    '.ccc-btop .cores{display:grid;grid-template-columns:repeat(auto-fit,minmax(102px,1fr));gap:5px 12px;max-height:166px;overflow:auto;scrollbar-width:thin;scrollbar-color:#405573 transparent}',
+    '.ccc-btop .cores{display:grid;grid-template-columns:repeat(auto-fit,minmax(102px,1fr));gap:5px 12px}',
     '.ccc-btop .cores .bar{gap:2px}.ccc-btop .track{display:block;height:5px;background:#304159;border-radius:4px;overflow:hidden;margin:4px 0}.ccc-btop .track i{display:block;height:100%;background:currentColor}',
     '.ccc-btop .btn,.ccc-btop select,.ccc-btop input{font:inherit!important;background:#1f3249!important;color:#ecf5ff!important;border:1px solid #405573!important;border-radius:6px!important;min-width:0!important;width:auto!important;max-width:100%;height:auto!important;padding:4px 9px!important;margin:0!important;box-shadow:none!important}',
     '.ccc-btop .btn:hover{border-color:var(--mint)!important}.ccc-btop .btn:disabled{opacity:.5}.ccc-btop input::placeholder{color:#a8bacd}',
-    '.ccc-btop .scroll{overflow:auto;margin:10px 0}.ccc-btop table{width:100%;min-width:530px;border-collapse:collapse;color:#ebf3ff;background:transparent!important}',
+    '.ccc-btop table{margin:10px 0;width:100%;min-width:0;border-collapse:collapse;color:#ebf3ff;background:transparent!important}',
     '.ccc-btop table tr,.ccc-btop table td,.ccc-btop table th{background:transparent!important;color:inherit;border:none!important;text-align:right;vertical-align:middle;padding:6px!important;white-space:nowrap}',
     '.ccc-btop table td{border-top:1px solid var(--line)!important}.ccc-btop table tr:hover{background:#20334d!important}.ccc-btop table :is(td,th):nth-child(2){text-align:left}',
     '.ccc-btop table .btn{background:transparent!important;border:0!important;color:var(--blue)!important;padding:2px!important}.ccc-btop table td .btn{color:var(--amber)!important}',
@@ -105,7 +106,14 @@ const css = [
     '.ccc-btop .io svg{height:46px;margin:5px 0}.ccc-btop .io .bar{gap:3px 8px}.ccc-btop .io .title{font-size:14px}',
     '.ccc-btop .io .box .bar:first-child{min-height:29px;margin-bottom:3px}.ccc-btop .io .btn,.ccc-btop .io select{font-size:12px!important;padding:2px 6px!important}',
     '.ccc-btop .volume{display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:8px}.ccc-btop .volume .track{min-width:20px}',
-    '.ccc-btop .tree-name{display:inline-flex;align-items:center;gap:4px}.ccc-btop .tree-name .btn{color:var(--mint)!important}.ccc-btop .tree-name .muted{font-family:monospace}',
+    '.ccc-btop .tree-name{display:inline-flex;max-width:100%;align-items:center;gap:4px}.ccc-btop .tree-name .btn{color:var(--mint)!important}.ccc-btop .tree-name .muted{font-family:monospace}',
+    '.ccc-btop table td:nth-child(2){white-space:normal;overflow-wrap:anywhere}.ccc-btop tbody tr{height:'+processRowHeight+'px}',
+    '@container (max-width:620px){',
+    '.ccc-btop table,.ccc-btop thead,.ccc-btop tbody{display:block}',
+    '.ccc-btop table tr{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));height:auto;border-top:1px solid var(--line)!important}',
+    '.ccc-btop table tr :is(td,th){min-width:0;text-align:left;white-space:normal;overflow-wrap:anywhere;border:none!important}',
+    '.ccc-btop table td[colspan]{grid-column:1/-1}.ccc-btop .tree-name{padding-left:0!important}.ccc-btop table .btn{white-space:normal}',
+    '}',
     '@container (min-width:660px){.ccc-btop .io .box.triple{grid-column:span 2}}',
     '@container (min-width:660px) and (max-width:939px){.ccc-btop .io .triple{padding:8px;font-size:12px}.ccc-btop .io .triple .muted{font-size:11px}}',
     '@container (max-width:659px){.ccc-btop .cards{grid-template-columns:1fr}.ccc-btop .io .box{grid-column:1/-1}.ccc-btop .box{padding:10px}}',
@@ -156,7 +164,8 @@ return view.extend({
         const history = [];
         let last, latest, paused = false, busy = false, interval = 2, next = 0;
         let sort = 'cpu', desc = true, page = 0;
-        const size = 15;
+        const minRows = 15;
+        let size = minRows;
         const search = E('input',{type:'search',placeholder:'搜索进程名或 PID','aria-label':'搜索进程名或 PID',
             input:() => { page = 0; drawTable(); }});
         let extras = savedInterfaces(), treeMode = false, layout = '';
@@ -229,6 +238,34 @@ return view.extend({
         speed.value = '2';
         const prev = button('上一页',() => { page--; drawTable(); });
         const forward = button('下一页',() => { page++; drawTable(); });
+        const pager = bar(label('点击列名排序 · 单核满载为 100%','muted'),bar(prev,pageInfo,forward));
+        // Measure from the page origin so scrolling never changes the current page size.
+        function fitProcesses() {
+            const body = table.tBodies[0];
+            if (!body || !body.rows.length || body.rows[0].cells.length === 1) return;
+            // Leave space for the pager, panel padding and LuCI footer. Use the CSS
+            // row minimum so wrapped names and a short last page cannot resize each other.
+            const top = body.getBoundingClientRect().top + window.scrollY;
+            const available = window.innerHeight - top - pager.offsetHeight - 90;
+            const capacity = Math.max(minRows, Math.floor(available / processRowHeight));
+            if (capacity !== size) {
+                page = Math.floor(page * size / capacity);
+                size = capacity;
+                drawTable();
+            }
+        }
+        if (typeof ResizeObserver !== 'undefined') {
+            const observer = new ResizeObserver(() => {
+                if (!table.isConnected) {
+                    observer.disconnect();
+                    window.removeEventListener('resize',fitProcesses);
+                    return;
+                }
+                requestAnimationFrame(fitProcesses);
+            });
+            for (const el of [cpu,ioGrid,table,pager]) observer.observe(el);
+            window.addEventListener('resize',fitProcesses);
+        }
         function confirmExit(p) {
             const send = button('请求结束',async () => {
                 send.disabled = true;
@@ -375,8 +412,7 @@ return view.extend({
                 E('div',{class:'cards'},[box(cpu),box(ram)]),
                 ioGrid,
                 box(bar(bar(label('进程','title'),count),bar(mode,search)),
-                    E('div',{class:'scroll'},[table]),
-                    bar(label('点击列名排序 · 单核满载为 100%','muted'),bar(prev,pageInfo,forward)))
+                    table,pager)
             ])
         ]);
     }

@@ -35,6 +35,11 @@ const view = new Function('view','rpc','ui','dom','L','document','fetch','E', sr
         assert.equal(nodes(tree).filter(n => n.tag === 'option').length,2);
         assert.equal(nodes(tree).some(n => n.children.includes('下载到路由器并校验')),state);
         assert.ok(nodes(tree).some(n => n.tag === 'td' && n.children.includes('<img onerror=x>')));
+        const notes = nodes(tree).find(n => n.class === 'ccc-release-notes');
+        assert.ok(notes && !notes.style);
+        const css = nodes(tree).find(n => n.tag === 'style').children.join('');
+        assert.match(css,/min-height:max\(26em,calc\(100dvh/);
+        assert.doesNotMatch(css,/overflow:\s*(auto|scroll)/);
         const select = nodes(tree).find(n => n.tag === 'select');
         select.value = '1';
         select.change();
