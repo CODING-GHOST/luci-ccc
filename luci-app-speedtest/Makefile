@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-speedtest
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 PKG_LICENSE:=GPL-2.0-only
 PKGARCH:=all
 
@@ -15,7 +15,7 @@ define Package/luci-app-speedtest
   TITLE:=Network speed tests and volatile history for LuCI
   DEPENDS:=+luci-base +rpcd +python3 +ca-bundle
   # Runtime executables come from the target feed, not the plugin SDK.
-  EXTRA_DEPENDS:=speedtest-go, librespeed-cli, iperf3, ip-full
+  EXTRA_DEPENDS:=speedtest-go (>=1.7.10), librespeed-cli (>=1.0.14), iperf3 (>=3), ip-full (>=5)
 endef
 
 define Build/Compile
