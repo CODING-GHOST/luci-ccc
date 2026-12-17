@@ -33,6 +33,9 @@ const view=new Function('view','rpc','dom','poll','L','document','E',src)(
     const button=name=>nodes(root).find(n=>n.tag==='button'&&n.textContent===name);
     const change=(name,v)=>{const n=byLabel(name);n.value=v;n.change();};
     assert.ok(root.textContent.includes('1 MB/s = 8 Mb/s'));
+    const units=nodes(root).find(n=>n.class==='st-group st-units');
+    assert.deepEqual(units.children.map(n=>n.textContent),['Mb/s','MB/s']);
+    assert.match(nodes(root).find(n=>n.tag==='style').textContent,/\.st-units button\.st-btn\{text-transform:none!important/);
     assert.ok(root.textContent.includes('800.00'));
     button('MB/s').click();
     assert.ok(root.textContent.includes('100.00'));

@@ -38,6 +38,7 @@ const css = `
 .ccc-st .st-panel{border:1px solid var(--line);border-radius:12px;background:var(--panel);padding:clamp(12px,1.6vw,20px);margin-top:14px}
 .ccc-st :is(.st-btn,select,input){font:inherit!important;min-width:0!important;max-width:100%;color:var(--text)!important;background:#20344b!important;border:1px solid #3a526a!important;border-radius:7px!important;padding:7px 11px!important;line-height:1.5!important;margin:0!important;box-shadow:none!important;height:auto!important}
 .ccc-st .st-btn{white-space:normal;cursor:pointer;width:auto!important}
+.ccc-st .st-units button.st-btn{text-transform:none!important}
 .ccc-st .st-btn:hover,.ccc-st .st-btn:focus-visible{border-color:var(--down)!important}
 .ccc-st .st-btn[aria-pressed=true]{color:var(--down)!important;border-color:#3c9c91!important;background:#153f43!important}
 .ccc-st .st-btn.st-go{font-weight:700!important;background:var(--down)!important;color:#0a312b!important;border:none!important;padding:9px 24px!important}
@@ -160,7 +161,7 @@ return view.extend({
         const libre=key=>key==='global'||key==='proxy';
         let previousID='', running=false, polling=false, notice='';
         try { if (localStorage.getItem(storageKey)==='MB/s') unit='MB/s'; } catch {}
-        const tabs=box('st-group st-modes'), units=box('st-group');
+        const tabs=box('st-group st-modes'), units=box('st-group st-units');
         const node=select('测速节点',[],updateForm);
         const customID=E('input',{type:'text',inputmode:'numeric',maxlength:8,placeholder:'输入节点 ID','aria-label':'节点 ID'});
         const device=select('出口接口',[['','系统默认'],...(initial.devices||[]).map(v=>[v,v])]);
