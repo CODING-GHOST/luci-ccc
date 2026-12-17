@@ -8,7 +8,8 @@ const nodes = el => typeof el === 'object' && el ? [el, ...el.children.flatMap(n
 const version = tag_name => ({ tag_name, body: '## Changes\n| A | B |\n|---|---|\n| v | <img onerror=x> |',
     assets: [{name:'a.img',size:12},{name:'a.img.sha256'}], published_at:'2026-01-01' });
 let rpcCall = () => {}, offline = false, requests = 0;
-const view = new Function('view','rpc','ui','dom','L','document','fetch','E', src)(
+let nextPoll;
+const view = new Function('view','rpc','ui','dom','L','document','fetch','E','setTimeout', src)(
     {extend: x => x}, {declare: spec => (...args) => rpcCall(spec.method, ...args)},
     {createHandlerFn: (_,fn) => fn, addNotification() {}},
     {content(el, children) { el.children = children; }}, {hasViewPermission: () => true},
@@ -19,8 +20,30 @@ const view = new Function('view','rpc','ui','dom','L','document','fetch','E', sr
         if (offline) throw new Error('offline');
         return {ok:true,json:async () => url.endsWith('/latest') ?
             version('v2') : [version('v2'), version('v1'), {...version('rc'),prerelease:true}]};
-    }, E);
+    }, E, (fn, ms) => {
+        if (ms === 2000) nextPoll = fn;
+        else return setTimeout(fn, ms);
+    });
 (async () => {
+    const job = {phase:'downloading', tag:'v3', size:4*1048576};
+    const active = view.render([{release:{}},{job}]);
+    const bar = () => nodes(active).find(n => n.tag === 'progress');
+    assert.equal(bar().value, 0);
+    assert.equal(bar().max, job.size);
+    for (const [received, label] of [[3*1048576,'75.0%'],[job.size-1,'99.9%'],[job.size,'100%']]) {
+        rpcCall = () => ({job:{...job,received}});
+        await nextPoll();
+        assert.equal(bar().value, received);
+        assert.ok(nodes(active).some(n => n.children.includes(label)));
+    }
+    assert.ok(nodes(active).some(n => n.children.includes('正在校验 v3')));
+    for (const phase of ['ready','failed']) {
+        const page = view.render([{release:{}},{job}]);
+        rpcCall = () => ({job:{...job,phase,asset:'a.img',sha256:'abc',error:'校验失败'}});
+        await nextPoll();
+        assert.ok(!nodes(page).some(n => n.tag === 'progress'));
+    }
+    rpcCall = () => {};
     for (const [installed, expected] of [
         [{repository:'CODING-GHOST/ImmortalWrt-x86-ImageBuilder',tag:'2026.12.13-1612-49132481735'}, '2026-12-14 00:12 UTC+8（根据构建标签）'],
         [{built_at:'2026-12-15 12:30:00 UTC+8'}, '2026-12-15 12:30:00 UTC+8']

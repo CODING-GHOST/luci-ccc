@@ -147,8 +147,19 @@ return view.extend({
             if (downloadButton) downloadButton.disabled = !writable || busy || job.phase === 'ready';
             const children = [];
             if (busy) {
-                children.push(E('p', { class: 'spinning' }, [text('下载并校验 ' + job.tag + '　' +
-                    mib(job.received || 0) + ' / ' + mib(job.size))]));
+                const received = Math.max(0, job.received || 0);
+                const total = job.size;
+                // 下载满额只表示收到全部字节，校验结果仍以路由器返回的状态为准。
+                const complete = received >= total;
+                const percent = complete ? '100%' : Math.min(99.9, received * 100 / total).toFixed(1) + '%';
+                children.push(E('div', { class: 'ccc-download' }, [
+                    E('div', { class: 'spinning' }, [text((complete ? '正在校验 ' : '正在下载 ') + job.tag)]),
+                    E('div', { class: 'ccc-transfer' }, [
+                        E('span', {}, [text(mib(received) + ' / ' + mib(total))]),
+                        E('strong', {}, [text(percent)])
+                    ]),
+                    E('progress', { 'aria-label': '固件下载进度', max: total, value: Math.min(received, total) })
+                ]));
                 setTimeout(refresh, 2000);
             }
             if (job.phase === 'failed') children.push(E('p', { class: 'alert-message danger' }, [text(job.error)]));
@@ -277,6 +288,9 @@ return view.extend({
             E('style', {}, [text(`
                 .ccc-ota { overflow-wrap:anywhere }
                 .ccc-ota select { max-width:100%; min-width:0 }
+                .ccc-ota .ccc-download { max-width:42rem; margin:1em 0; display:grid; gap:.45em; font-variant-numeric:tabular-nums }
+                .ccc-ota .ccc-transfer { display:flex; justify-content:space-between; gap:.5em; flex-wrap:wrap }
+                .ccc-ota .ccc-download progress { display:block; width:100%; min-width:0; height:.85rem; accent-color:#159879 }
                 .ccc-ota .ccc-release-notes { min-height:26em; min-height:max(26em,calc(100dvh - var(--notes-top, 100dvh) - 5rem)); line-height:1.65 }
                 .ccc-release-notes pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:none; overflow:visible }
                 .ccc-release-notes .table { width:100%; max-width:100%; min-width:0; overflow:visible }
